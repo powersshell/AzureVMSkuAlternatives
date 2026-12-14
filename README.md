@@ -11,6 +11,7 @@
 
 ### 2026-12-14
 
+- **fix:** Pre-extract catalog failure counts and printed SKU examples across whole bounded job logs so automated triage does not miss assertions before the log tail.
 - **fix:** Keep successful-workflow notifications from cancelling queued failure reviews; require positive runtime health before an operator refresh when Flex Resource Health is unknown.
 - **fix:** Reconcile ready-region SKU inventories hourly with bounded scans and durable rotation; serialize refresh writers with a shared Table lease to prevent overlapping catalog updates.
 - **improvement:** Collect the reviewer's bounded seven-day run inventory deterministically, retaining successful runs for recovery checks instead of relying on the agent to paginate.
@@ -386,6 +387,11 @@ failures, explicitly reporting any scan limits. The event allowlist covers all
 14 current deployment, refresh and quality workflows; add new workflow names
 to the source when introducing checks. It excludes itself to prevent recursion;
 scheduled reviews can still diagnose prior review failures.
+Setup also scans up to ten entire failed-job logs (five MB each) from the newest
+failed run per workflow, extracting catalog counts, printed SKU examples and
+exception types. This prevents a tail-only agent read from overlooking an earlier
+catalog assertion. Log-read failures remain explicit; root-cause analysis and
+older failures still require agent evidence reads.
 New findings, meaningful changes and confirmed recoveries are posted in
 [the tracking issue](https://github.com/powersshell/AzureVMSkuAlternatives/issues/35);
 unchanged findings do not produce duplicate comments. Run summaries and agent

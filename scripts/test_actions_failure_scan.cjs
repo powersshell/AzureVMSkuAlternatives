@@ -9,13 +9,18 @@ const source = workflow.split("          script: |\n")[1].split("\ntools:")[0]
   .split("\n").map(line => line.replace(/^            /, "")).join("\n");
 const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
 
-async function collect(pages) {
+async function collect(pages, { jobs = [], logs = "", logError } = {}) {
   const calls = [];
   let inventory;
   const github = { rest: { actions: {
     async listWorkflowRunsForRepo(args) {
       calls.push(args);
       return { data: { workflow_runs: pages[args.page - 1] } };
+    },
+    async listJobsForWorkflowRun() { return { data: { jobs } }; },
+    async downloadJobLogsForWorkflowRun() {
+      if (logError) throw logError;
+      return { data: logs };
     }
   } } };
   await new AsyncFunction("github", "context", "core", source)(
@@ -49,6 +54,31 @@ test("ten full pages are explicitly incomplete, not silently truncated", async (
   assert.equal(calls.length, 10);
   assert.equal(inventory.complete, false);
   assert.equal(inventory.runs.length, 200);
+});
+
+test("extracts catalog failures from the whole log, not just its tail", async () => {
+  const { inventory } = await collect([[runs[0]]], {
+    jobs: [{ id: 7, conclusion: "failure", name: "check" }],
+    logs: "FAIL canadacentral: enumerated=1286, served=1275, missing=11; ['Standard_L96as_v5']\n"
+      + "PASS other-region\n".repeat(1000)
+      + "KeyError: 'state'\n"
+  });
+  const evidence = inventory.jobEvidence[0];
+  assert.equal(evidence.scannedWholeLog, true);
+  assert.deepEqual(evidence.catalogGaps, [{
+    region: "canadacentral", enumerated: 1286, served: 1275,
+    missingCount: 11, printedSkuExamples: ["Standard_L96as_v5"]
+  }]);
+  assert.deepEqual(evidence.exceptionTypes, ["KeyError"]);
+});
+
+test("unreadable logs are explicit evidence gaps", async () => {
+  const { inventory } = await collect([[runs[0]]], {
+    jobs: [{ id: 7, conclusion: "failure", name: "check" }],
+    logError: { status: 503 }
+  });
+  assert.match(inventory.jobEvidence[0].readError, /503/);
+  assert.equal(inventory.jobEvidence[0].scannedWholeLog, undefined);
 });
 
 test("success notifications cannot displace failure or manual reviews", () => {
