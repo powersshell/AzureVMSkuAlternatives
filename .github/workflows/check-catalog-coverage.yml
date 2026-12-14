@@ -51,4 +51,12 @@ jobs:
       - name: Check catalog coverage in all public regions
         env:
           AZURE_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
-        run: python scripts/check_catalog_coverage.py --all-regions
+        run: python scripts/check_catalog_coverage.py --all-regions --diagnostics catalog-coverage.json
+      - name: Retain catalog coverage evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: catalog-coverage
+          path: catalog-coverage.json
+          if-no-files-found: warn
+          retention-days: 14

@@ -1,5 +1,9 @@
 # Changelog
 
+## 2026-12-14
+- **improvement:** Enable dedicated Actions triage issues and repository-scoped read-only log/source evidence, retaining threat-checked publication and human-approved repairs. Require pagination or an explicit incomplete-scan warning.
+- **fix:** Preserve complete missing-SKU names and cache timestamps in coverage artifacts, and add an evidence-first, single-region operator refresh with telemetry prerequisites and independent post-refresh verification.
+
 ## 2026-11-23
 - **improvement:** Prepare GitHub-hosted Copilot reviews on main-branch workflow failures, with twice-daily recovery checks and a seven-day bounded lookback. Findings go to issue #35; activation requires merging the workflow and configuring its Copilot secret. No automatic production changes.
 - **feature:** Let the Actions reviewer open up to three deduplicated, unassigned triage issues per review for confirmed unresolved main-branch failures, while retaining issue #35 as the summary. Human review still gates repairs, and log-access restrictions remain unchanged.

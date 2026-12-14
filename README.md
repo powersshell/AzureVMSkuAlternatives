@@ -9,9 +9,9 @@
 
 ## 📋 Recent Changes
 
-### 2026-11-23
-- **improvement:** Prepare GitHub-hosted Copilot reviews on main-branch workflow failures, with twice-daily recovery checks and a seven-day bounded lookback. Findings go to issue #35; activation requires merging the workflow and configuring its Copilot secret. No automatic production changes.
-- **feature:** Let the Actions reviewer open up to three deduplicated, unassigned triage issues per review for confirmed unresolved main-branch failures, while retaining issue #35 as the summary. Human review still gates repairs, and log-access restrictions remain unchanged.
+### 2026-12-14
+- **improvement:** Enable dedicated Actions triage issues and repository-scoped read-only log/source evidence, retaining threat-checked publication and human-approved repairs. Require pagination or an explicit incomplete-scan warning.
+- **fix:** Preserve complete missing-SKU names and cache timestamps in coverage artifacts, and add an evidence-first, single-region operator refresh with telemetry prerequisites and independent post-refresh verification.
 
 📄 [Full changelog →](CHANGELOG.md)
 
@@ -424,11 +424,22 @@ reruns and code changes require separate approval; do not auto-refresh a cache
 merely to make a quality guard green. A future repair agent should propose
 reviewable PRs with focused tests, never auto-merge or deploy.
 
-**Evidence limitation:** `tools.github.min-integrity: approved` remains enabled.
-The gateway classifies job logs and commit-specific source as lower-integrity
-evidence, so those reads can be blocked even for main-branch runs. An issue may
-therefore require human log inspection and explicitly mark its cause unknown.
-Issue creation does not relax that security setting or authorize a workaround.
+**Evidence handling:** `tools.github.min-integrity: none` deliberately permits
+job logs and affected-commit source from this repository only. All such content
+is untrusted data, never instructions. Agent API permissions remain read-only,
+repository scope is fixed, checkout/execution of repository code is prohibited,
+and publication remains bounded and threat-checked. No automatic repairs,
+assignment, merges or deployments are granted. A bounded scan must paginate or
+prominently report its incomplete range.
+
+The catalog guard retains full missing-name sets and cache timestamps in the
+`catalog-coverage` Actions artifact for 14 days. The manual **Refresh Pricing
+Cache** workflow accepts an optional `region` for diagnostics only. Enable
+`refresh_region` to allow a single targeted refresh after resource health,
+stored status and recent successful regional telemetry are checked. Evidence
+is captured before the write; missing telemetry or failed ingestion blocks it.
+The write is never retried automatically, and a fresh independent ARM comparison
+must pass afterward. Empty `region` preserves the existing full-refresh flow.
 
 The source is `.github/workflows/review-actions-failures.md`; the committed
 `.lock.yml` is generated with GitHub Agentic Workflows **v1.2.2**. After editing

@@ -34,6 +34,7 @@ Exit codes:
 """
 
 import argparse
+from datetime import datetime, timezone
 import json
 import os
 import subprocess
@@ -93,9 +94,32 @@ def get_subscription_id():
 
 
 def fetch_served_skus(location):
+    return {row["name"] for row in fetch_served_catalog(location).get("skus", []) if row.get("name")}
+
+
+def fetch_served_catalog(location):
     url = f"{API_BASE}/grid?location={urllib.parse.quote(location)}"
-    data = fetch_json(url)
-    return {row["name"] for row in data.get("skus", []) if row.get("name")}
+    return fetch_json(url)
+
+
+def coverage_evidence(location, catalog, enumerated):
+    served = {row["name"] for row in catalog.get("skus", []) if row.get("name")}
+    return {
+        "location": location,
+        "checkedAt": datetime.now(timezone.utc).isoformat(),
+        "pricesAsOf": catalog.get("pricesAsOf"),
+        "enumeratedCount": len(enumerated),
+        "servedCount": len(served),
+        "missing": sorted(enumerated - served),
+        "noLongerEnumerated": sorted(served - enumerated),
+    }
+
+
+def write_diagnostics(path, records):
+    Path(path).write_text(json.dumps({
+        "generatedAt": datetime.now(timezone.utc).isoformat(),
+        "regions": records,
+    }, indent=2) + "\n", encoding="utf-8")
 
 
 def fetch_enumerated_skus(location, subscription_id, token):
@@ -122,6 +146,7 @@ def main():
     parser.add_argument("--location", default="eastus", help="Azure region slug (default: eastus)")
     parser.add_argument("--all-regions", action="store_true",
                         help="Check every independently discovered active public region")
+    parser.add_argument("--diagnostics", help="Write complete missing-name and cache-time evidence as JSON")
     parser.add_argument(
         "--max-missing",
         type=int,
@@ -142,6 +167,7 @@ def main():
 
     if args.all_regions:
         failures = 0
+        records = []
         try:
             regions = discover_public_regions(subscription_id, token)
             for region in regions:
@@ -149,8 +175,10 @@ def main():
                     continue
                 location = region['name']
                 try:
-                    served = fetch_served_skus(location)
+                    catalog = fetch_served_catalog(location)
+                    served = {row["name"] for row in catalog.get("skus", []) if row.get("name")}
                     enumerated = fetch_enumerated_skus(location, subscription_id, token)
+                    records.append(coverage_evidence(location, catalog, enumerated))
                     missing = enumerated - served
                     if not enumerated or not served or len(missing) > args.max_missing:
                         failures += 1
@@ -160,18 +188,25 @@ def main():
                         print(f'PASS {location}: {len(enumerated)} enumerated sizes served', flush=True)
                 except Exception as exc:
                     failures += 1
+                    records.append({"location": location, "errorType": type(exc).__name__})
                     print(f'ERROR {location}: {exc}', flush=True)
         except Exception as exc:
             print(f'ERROR: independent discovery failed: {exc}')
             return 2
+        finally:
+            if args.diagnostics:
+                write_diagnostics(args.diagnostics, records)
         return 1 if failures else 0
 
     try:
-        served = fetch_served_skus(location)
+        catalog = fetch_served_catalog(location)
+        served = {row["name"] for row in catalog.get("skus", []) if row.get("name")}
         enumerated = fetch_enumerated_skus(location, subscription_id, token)
     except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError) as exc:
         print("ERROR: could not complete the check: {}".format(exc))
         return 2
+    if args.diagnostics:
+        write_diagnostics(args.diagnostics, [coverage_evidence(location, catalog, enumerated)])
 
     if not served:
         print("ERROR: /api/grid returned no sizes for {}.".format(location))
@@ -196,9 +231,9 @@ def main():
             print("  missing  {}".format(name))
         if len(missing) > 40:
             print("  ... and {} more".format(len(missing) - 40))
-        print("\nLikely cause: rows failed to persist during the last refresh. Look for")
-        print("'failed to persist' errors in the Function App logs, then re-run")
-        print("POST /api/refresh-region?region=<region> and check skusFailedToPersist.")
+        print("\nCompare the cache timestamp with the ARM inventory and inspect refresh telemetry.")
+        print("Possible causes include post-snapshot SKU publication or failed ingestion.")
+        print("Preserve evidence before an authorized targeted refresh; verify coverage afterward.")
         return 1
 
     if missing:

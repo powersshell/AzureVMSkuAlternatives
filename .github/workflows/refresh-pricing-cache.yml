@@ -2,6 +2,15 @@ name: Refresh Pricing Cache
 
 on:
   workflow_dispatch:
+    inputs:
+      region:
+        description: "Optional region: preserve evidence and inspect telemetry instead of a full refresh"
+        type: string
+        default: ""
+      refresh_region:
+        description: "After healthy telemetry is confirmed, refresh this region once and verify coverage"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -32,7 +41,29 @@ jobs:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
           subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      - name: Inspect and optionally refresh one region
+        if: inputs.region != ''
+        shell: bash
+        env:
+          REGION: ${{ inputs.region }}
+          REFRESH_REGION: ${{ inputs.refresh_region }}
+          AZURE_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+        run: |
+          set -euo pipefail
+          az extension add --name log-analytics --only-show-errors
+          args=(--region "$REGION")
+          if [ "$REFRESH_REGION" = "true" ]; then args+=(--refresh); fi
+          python scripts/refresh_region_once.py "${args[@]}"
+      - name: Retain regional evidence
+        if: always() && inputs.region != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: regional-refresh-evidence
+          path: regional-refresh-evidence.json
+          if-no-files-found: warn
+          retention-days: 14
       - name: Start the existing full regional refresh
+        if: inputs.region == ''
         shell: bash
         run: |
           set -euo pipefail
@@ -48,6 +79,7 @@ jobs:
           unset KEY
           echo "Full regional refresh requested at $STARTED; waiting for completion telemetry."
       - name: Verify refresh completion
+        if: inputs.region == ''
         shell: bash
         run: |
           set -euo pipefail
@@ -102,6 +134,7 @@ jobs:
               raise SystemExit("No completed refresh was observed within 60 minutes.")
           PY
       - name: Verify temporary-disk metadata in every refreshed region
+        if: inputs.region == ''
         env:
           AZURE_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
         run: |
