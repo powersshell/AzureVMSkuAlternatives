@@ -2,6 +2,7 @@
 
 ## 2026-12-14
 
+- **fix:** Keep ordinary visits on Find alternatives instead of switching tabs after regions load. Restore saved Browse settings on entry, open shared Browse links immediately, and respect tab choices during loading or retry.
 - **improvement:** Add read-only paired ARM inventory capture with shared credentials, page request IDs, disputed SKU records and recent reconciliation telemetry to diagnose catalog discrepancies without refreshing production.
 - **fix:** Require explicit ARM region membership for catalog enumeration, refresh and reconciliation, and retain mismatched source locations in coverage evidence instead of trusting a server-side filter alone.
 - **fix:** Pre-extract catalog failure counts and printed SKU examples across whole bounded job logs so automated triage does not miss assertions before the log tail.

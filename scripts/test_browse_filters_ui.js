@@ -13,7 +13,7 @@ function node(id) {
         value: '', checked: false, selectedOptions: [], options: [], innerHTML: '', textContent: '',
         listeners: new Map(),
         validity: { badInput: false }, attributes: {}, disabled: false,
-        setAttribute(key, value) { this.attributes[key] = value; },
+        setAttribute(key, value) { this.attributes[key] = String(value); },
         getAttribute(key) { return this.attributes[key] || ''; },
         querySelectorAll: () => [], addEventListener(event, callback) { this.listeners.set(event, callback); }, focus() {},
         classList: { add() {}, remove() {}, toggle() {} }
@@ -21,11 +21,11 @@ function node(id) {
     return nodes.get(id);
 }
 const storage = new Map();
-let replaced = '', warning = '';
+let replaced = '', warning = '', gridLoads = 0;
 const context = vm.createContext({
-    document: { getElementById: node, querySelectorAll: () => [] },
+    document: { getElementById: node, querySelectorAll: () => [], body: { dataset: {} } },
     window: { location: { href: 'https://example.test/?unrelated=keep' },
-        history: { replaceState(a, b, url) { replaced = String(url); } } },
+        history: { replaceState(a, b, url) { replaced = context.window.location.href = String(url); } } },
     localStorage: { getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value) },
     console: { warn: message => { warning = message; } }, URL,
     ALL_REGIONS: [{ value: 'eastus' }, { value: 'westus' }],
@@ -34,7 +34,8 @@ const context = vm.createContext({
     currentMode: 'browse', currentPricingOS: 'linux', currentPricingModel: 'payg',
     renderGridFacets() {}, renderGrid() {}, showError: message => { throw Error(message); },
     locationChoices: { setChoiceByValue: value => { node('location').value = value; } },
-    updateOnboardingState() {}, updateRegionHint() {}, loadSkusForRegion() {}, switchMode: mode => { context.currentMode = mode; },
+    updateOnboardingState() {}, updateRegionHint() {}, loadSkusForRegion() {},
+    trackEvent() {}, showGridEmpty() {}, loadGrid() { gridLoads++; }, exportGridCsv() {}, exportGridXlsx() {},
     setPricingOS: os => { context.currentPricingOS = os; },
     setPricingModel: model => { context.currentPricingModel = model; }
 });
@@ -58,7 +59,7 @@ context.Choices = class {
 vm.runInContext(browse, context);
 for (const name of ['isSavingsPlan', 'getDiscountMultiplier', 'getHourlyPrice', 'getMonthlyPrice',
     'gridRowPricing', 'gridPriceValue', 'getGridFilters', 'applyGridFilters', 'sortGridRows',
-    'buildGridExportModel', 'savingsPlanExportValues', 'resetGridFilters', 'escapeHtml']) {
+    'buildGridExportModel', 'savingsPlanExportValues', 'resetGridFilters', 'escapeHtml', 'switchMode']) {
     const match = app.match(new RegExp(`^function ${name}\\b[\\s\\S]*?^}`, 'm'));
     assert.ok(match, `Missing production helper ${name}`);
     vm.runInContext(match[0], context);
@@ -154,7 +155,7 @@ for (const invalid of [
 ]) assert.throws(() => context.normalizeBrowseState(invalid));
 assert.equal(context.normalizeBrowseState({ ...state, filters: {
     ...state.filters, values: { unknownField: '<script>' } } }).filters.values.unknownField, undefined);
-vm.runInContext('browseReady = true', context);
+vm.runInContext('browseReady = true; browseStateRestored = true;', context);
 context.persistBrowseState(state.filters);
 assert.equal(new URL(replaced).searchParams.get('unrelated'), 'keep');
 assert.equal(storage.size, 1);
@@ -242,6 +243,11 @@ const stored = { ...state, filters: { ...state.filters, search: 'saved search',
 storage.set('vmsku_browse_v1', JSON.stringify(stored));
 context.window.location.href = 'https://example.test/';
 context.initializeBrowseFilters();
+context.currentMode = 'compare';
+context.restoreBrowseFilters();
+assert.equal(context.currentMode, 'compare', 'saved Browse preferences must not navigate away from comparison');
+assert.equal(node('gridSearch').value, '', 'comparison does not restore hidden Browse preferences');
+context.currentMode = 'browse';
 context.restoreBrowseFilters();
 assert.equal(node('gridSearch').value, 'saved search', 'device state restores without a shared URL');
 assert.equal(context.readBrowseFilters().values.architecture[0], 'arm64');
@@ -275,5 +281,129 @@ assert.ok(node('browseStateNotice').textContent.includes('unavailable'));
     context.navigator.clipboard.writeText = async () => { throw Error('permission denied'); };
     await context.copyBrowseLink();
     assert.ok(node('browseStateNotice').textContent.includes('clipboard permissions'));
-    console.log('PASS: Browse matching, clearable categorical dropdowns, fixed architecture/Gen options, nullable capabilities, pricing, validation, persistence, clipboard feedback and export parity.');
+
+    // Run the real startup, retry, tab-switch and empty-grid render paths with a delayed catalog.
+    let startup;
+    context.document.addEventListener = (event, callback) => { startup = callback; };
+    vm.runInContext(app.slice(app.indexOf('// Wire up grid controls once the DOM is ready')), context);
+    vm.runInContext(app.match(/^function renderGrid\b[\s\S]*?^}/m)[0], context);
+    vm.runInContext(app.match(/document.getElementById\('retryRegions'\).addEventListener\('click', async \(\) => \{[\s\S]*?^    \}\);/m)[0], context);
+    const retry = node('retryRegions').listeners.get('click');
+    const regions = [{ value: 'eastus' }, { value: 'westus' }];
+    const saved = { ...stored, region: 'westus', currency: 'EUR', discount: 10, os: 'windows', model: 'ri3year' };
+    const savedText = JSON.stringify(saved);
+    const sharedUrl = 'https://example.test/?unrelated=keep&browse=' + encodeURIComponent(savedText) + '#details';
+    context.localStorage = { getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value) };
+    function start(href, knownRegions = false) {
+        context.switchMode('compare');
+        context.window.location.href = href;
+        context.ALL_REGIONS = knownRegions ? regions : [];
+        context.gridRows = [];
+        context.gridRegionLoaded = null;
+        context.gridCurrencyLoaded = null;
+        context.currentPricingOS = 'linux';
+        context.currentPricingModel = 'payg';
+        node('location').value = '';
+        node('currencyCode').value = 'USD';
+        node('discountPct').value = '0';
+        context.writeBrowseFilters(context.browseEmptyFilters());
+        storage.set('vmsku_browse_v1', savedText);
+        gridLoads = 0;
+        let resolve;
+        context.regionCatalogReady = new Promise(done => { resolve = done; });
+        const pending = startup();
+        return async (ready = true) => {
+            if (ready) context.ALL_REGIONS = regions;
+            resolve(ready);
+            await pending;
+        };
+    }
+    let finish = start('https://example.test/?unrelated=keep#details');
+    assert.equal(context.currentMode, 'compare');
+    await finish();
+    assert.equal(context.currentMode, 'compare', 'region completion cannot activate saved Browse state');
+    assert.equal(node('location').value, '', 'saved Browse region does not alter comparison');
+    assert.equal(node('currencyCode').value, 'USD');
+    assert.equal(storage.get('vmsku_browse_v1'), savedText, 'comparison does not overwrite saved Browse state');
+    context.switchMode('browse');
+    assert.equal(node('gridSearch').value, 'saved search', 'choosing Browse restores saved filters');
+    assert.equal(node('location').value, 'westus', 'unused context restores with the saved Browse view');
+    assert.equal(node('currencyCode').value, 'EUR');
+    assert.equal(context.currentPricingModel, 'ri3year');
+    node('gridSearch').value = 'new session';
+    context.switchMode('compare');
+    assert.equal(new URL(context.window.location.href).searchParams.has('browse'), false);
+    assert.equal(new URL(context.window.location.href).searchParams.get('unrelated'), 'keep');
+    assert.equal(new URL(context.window.location.href).hash, '#details');
+    context.switchMode('browse');
+    assert.equal(node('gridSearch').value, 'new session', 'tab changes do not reapply stale saved filters');
+
+    finish = start('https://example.test/');
+    await finish();
+    node('location').value = 'eastus';
+    node('discountPct').value = '5';
+    context.switchMode('browse');
+    assert.equal(node('gridSearch').value, 'saved search');
+    assert.equal(node('location').value, 'eastus', 'entering Browse preserves an active comparison region');
+    assert.equal(node('currencyCode').value, 'USD', 'entering Browse preserves active pricing');
+    assert.equal(node('discountPct').value, '5');
+    assert.equal(context.currentPricingOS, 'linux');
+    assert.equal(context.currentPricingModel, 'payg');
+
+    finish = start(sharedUrl);
+    assert.equal(context.currentMode, 'browse', 'a shared link selects Browse before regions finish loading');
+    assert.equal(node('tabBrowse').attributes['aria-selected'], 'true');
+    assert.equal(node('tabCompare').attributes['aria-selected'], 'false');
+    assert.equal(context.document.body.dataset.mode, 'browse');
+    assert.equal(context.window.location.href, sharedUrl, 'pending rendering must not replace the incoming shared state');
+    assert.equal(storage.get('vmsku_browse_v1'), savedText);
+    assert.equal(node('browseCopyLink').disabled, true, 'sharing waits for pending state restoration');
+    await finish();
+    assert.equal(node('gridSearch').value, 'saved search');
+    assert.equal(node('location').value, 'westus');
+    assert.equal(node('currencyCode').value, 'EUR');
+    assert.equal(Number(node('discountPct').value), 10);
+    assert.equal(context.currentPricingOS, 'windows');
+    assert.equal(context.currentPricingModel, 'ri3year');
+    assert.equal(node('browseCopyLink').disabled, false);
+    assert.equal(gridLoads, 1);
+
+    finish = start(sharedUrl);
+    context.switchMode('compare');
+    await finish();
+    assert.equal(context.currentMode, 'compare', 'a manual tab choice wins over delayed shared-link restoration');
+    assert.equal(context.document.body.dataset.mode, 'compare');
+    assert.equal(node('location').value, '');
+    assert.equal(node('currencyCode').value, 'USD');
+    assert.equal(gridLoads, 0);
+    assert.equal(new URL(context.window.location.href).searchParams.has('browse'), false);
+
+    finish = start(sharedUrl, true);
+    assert.equal(node('gridSearch').value, 'saved search');
+    await finish();
+    assert.equal(gridLoads, 1, 'an already available catalog does not trigger a second initialization');
+
+    finish = start(sharedUrl);
+    await finish(false);
+    assert.equal(context.currentMode, 'browse');
+    assert.equal(context.window.location.href, sharedUrl, 'catalog failure preserves shared state for retry');
+    context.loadRegionCatalog = async () => { context.ALL_REGIONS = regions; return true; };
+    await retry();
+    assert.equal(context.currentMode, 'browse');
+    assert.equal(node('gridSearch').value, 'saved search', 'successful retry completes pending Browse restoration');
+    assert.equal(gridLoads, 1);
+
+    finish = start(sharedUrl);
+    await finish(false);
+    let retryComplete;
+    context.loadRegionCatalog = () => new Promise(done => { retryComplete = done; });
+    const retryPending = retry();
+    context.switchMode('compare');
+    context.ALL_REGIONS = regions;
+    retryComplete(true);
+    await retryPending;
+    assert.equal(context.currentMode, 'compare', 'a manual tab choice also wins during catalog retry');
+    assert.equal(node('location').value, '');
+    assert.equal(gridLoads, 0);
+    console.log('PASS: Browse contracts, persistence, exports, delayed startup/retry, shared-link initialization and manual tab-choice regressions.');
 })().catch(error => { console.error(error); process.exitCode = 1; });

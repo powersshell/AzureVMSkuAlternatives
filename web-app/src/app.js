@@ -409,7 +409,7 @@ document.addEventListener('DOMContentLoaded', () => {
     skuChoices.disable();
     document.getElementById('retryRegions').addEventListener('click', async () => {
         regionCatalogReady = loadRegionCatalog();
-        if (await regionCatalogReady) restoreBrowseFilters();
+        if (await regionCatalogReady && currentMode === 'browse' && !browseStateRestored) switchMode('browse');
     });
     regionCatalogReady = loadRegionCatalog();
 
@@ -3321,6 +3321,7 @@ function switchMode(mode) {
     trackEvent('mode_switched', { mode, fromMode: previousMode });
 
     if (mode === 'browse') {
+        restoreBrowseFilters();
         const region = document.getElementById('location').value;
         const currency = document.getElementById('currencyCode').value || 'USD';
         if (!region) {
@@ -3329,6 +3330,16 @@ function switchMode(mode) {
             loadGrid();
         }
         renderGrid();
+    } else {
+        try {
+            const url = new URL(window.location.href);
+            if (url.searchParams.has('browse')) {
+                url.searchParams.delete('browse');
+                window.history.replaceState(null, '', url);
+            }
+        } catch (error) {
+            console.warn('Could not clear Browse link.', error);
+        }
     }
 }
 
@@ -3813,5 +3824,6 @@ document.addEventListener('DOMContentLoaded', async () => {
         if (currentMode === 'browse') renderGrid();
     });
     initializeBrowseFilters();
-    if (await regionCatalogReady) restoreBrowseFilters();
+    if (new URL(window.location.href).searchParams.has('browse')) switchMode('browse');
+    if (await regionCatalogReady && currentMode === 'browse' && !browseStateRestored) switchMode('browse');
 });

@@ -11,6 +11,7 @@
 
 ### 2026-12-14
 
+- **fix:** Keep ordinary visits on Find alternatives instead of switching tabs after regions load. Restore saved Browse settings on entry, open shared Browse links immediately, and respect tab choices during loading or retry.
 - **improvement:** Add read-only paired ARM inventory capture with shared credentials, page request IDs, disputed SKU records and recent reconciliation telemetry to diagnose catalog discrepancies without refreshing production.
 - **fix:** Require explicit ARM region membership for catalog enumeration, refresh and reconciliation, and retain mismatched source locations in coverage evidence instead of trusting a server-side filter alone.
 - **fix:** Pre-extract catalog failure counts and printed SKU examples across whole bounded job logs so automated triage does not miss assertions before the log tail.
@@ -27,7 +28,7 @@
 
 ## 🎯 What is This?
 
-**Browse all VMs** includes an expandable Advanced filters panel for hardware capabilities, security, zones, lifecycle and compute budgets. Requirements are combined across fields; selected options within a field are alternatives. Unknown values fail active requirements unless explicitly included, in which case matches are marked unverified. Copy Browse link shares region, pricing and filters; the last Browse view is also restored on this device. Exports include all matching pages. See [Browse filtering and data coverage](web-app/README.md#advanced-browse-filtering) for cache, pricing and preview limitations.
+**Browse all VMs** includes an expandable Advanced filters panel for hardware capabilities, security, zones, lifecycle and compute budgets. Requirements are combined across fields; selected options within a field are alternatives. Unknown values fail active requirements unless explicitly included, in which case matches are marked unverified. Copy Browse link shares region, pricing and filters, opening Browse directly. Ordinary visits start on Find alternatives; saved Browse settings are restored when you choose Browse without replacing region/pricing already in use. Exports include all matching pages. See [Browse filtering and data coverage](web-app/README.md#advanced-browse-filtering) for cache, pricing and preview limitations.
 
 In **Find Alternatives**, recommendations always meet the source's effective vCPU and RAM minimums. Priorities change ranking, not minimums. Smaller options appear only in the collapsed **Requires downsizing** section, with exact deficits and unknown facts. Display filters and price sorting apply separately within each group; comparison exports include qualified recommendations only. CPU/RAM qualification does not prove compatibility or affordability; boot, architecture, GPU, temporary disk, lifecycle and cost warnings still matter. The standalone PowerShell workflow is unchanged.
 

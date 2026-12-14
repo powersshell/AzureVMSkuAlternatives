@@ -38,6 +38,7 @@ const BROWSE_STORAGE_KEY = 'vmsku_browse_v1';
 const browseMultiChoices = new Map();
 let browseReady = false;
 let browseRestoring = false;
+let browseStateRestored = false;
 let browseStorageWarned = false;
 let browseValidationErrors = [];
 
@@ -315,7 +316,7 @@ function refreshBrowseSummary(filters, rows) {
     document.getElementById('browseUnverifiedCount').textContent = unverified ? `${unverified} matches have unverified requirements.` : '';
     document.getElementById('browseBudgetCurrency').textContent = document.getElementById('currencyCode').value || 'USD';
     for (const id of ['gridExportCsvBtn', 'gridExportXlsxBtn', 'browseCopyLink']) {
-        document.getElementById(id).disabled = browseValidationErrors.length > 0;
+        document.getElementById(id).disabled = !browseStateRestored || browseValidationErrors.length > 0;
     }
 }
 
@@ -406,7 +407,7 @@ function captureBrowseState(filters) {
 }
 
 function persistBrowseState(filters) {
-    if (!browseReady || browseRestoring || currentMode !== 'browse' || browseValidationErrors.length) return;
+    if (!browseReady || !browseStateRestored || browseRestoring || currentMode !== 'browse' || browseValidationErrors.length) return;
     let text;
     try {
         text = JSON.stringify(captureBrowseState(filters));
@@ -445,33 +446,39 @@ async function copyBrowseLink() {
 function initializeBrowseFilters() {
     buildBrowseControls();
     browseReady = true;
+    browseStateRestored = false;
     document.getElementById('browseAdvanced').addEventListener('input', () => { gridPage = 1; renderGrid(); });
     document.getElementById('browseAdvanced').addEventListener('change', () => { gridPage = 1; renderGrid(); });
     document.getElementById('browseCopyLink').addEventListener('click', copyBrowseLink);
 }
 
 function restoreBrowseFilters() {
+    if (!browseReady || browseStateRestored || currentMode !== 'browse' || !ALL_REGIONS.length) return;
+    browseStateRestored = true;
     let raw;
     try {
         const url = new URL(window.location.href);
-        raw = url.searchParams.has('browse') ? url.searchParams.get('browse') : localStorage.getItem(BROWSE_STORAGE_KEY);
+        const shared = url.searchParams.has('browse');
+        raw = shared ? url.searchParams.get('browse') : localStorage.getItem(BROWSE_STORAGE_KEY);
         if (raw === null) return;
         if (raw.length > 20000) throw Error('Browse state is too large.');
         const state = normalizeBrowseState(JSON.parse(raw));
         browseRestoring = true;
         writeBrowseFilters(state.filters);
-        document.getElementById('currencyCode').value = state.currency;
-        document.getElementById('discountPct').value = state.discount;
         gridSort = state.sort;
-        setPricingOS(state.os);
-        setPricingModel(state.model);
-        if (state.region) {
-            locationChoices.setChoiceByValue(state.region);
-            updateRegionHint();
-            updateOnboardingState();
-            loadSkusForRegion(state.region);
+        // A saved Browse view must not replace an active comparison's shared context.
+        if (shared || !document.getElementById('location').value) {
+            document.getElementById('currencyCode').value = state.currency;
+            document.getElementById('discountPct').value = state.discount;
+            setPricingOS(state.os);
+            setPricingModel(state.model);
+            if (state.region) {
+                locationChoices.setChoiceByValue(state.region);
+                updateRegionHint();
+                updateOnboardingState();
+                loadSkusForRegion(state.region);
+            }
         }
-        switchMode('browse');
     } catch (error) {
         console.warn('Could not restore Browse filters.', error);
         document.getElementById('browseStateNotice').textContent = 'Saved/shared Browse filters could not be restored. Reset filters to start fresh.';
