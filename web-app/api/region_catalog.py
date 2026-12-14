@@ -20,7 +20,7 @@ def utc_now():
     return datetime.now(timezone.utc).isoformat()
 
 
-def arm_collection(url, token):
+def arm_collection(url, token, page_observer=None):
     """Read every page, rejecting truncated, cyclic or off-origin continuations."""
     items, seen = [], set()
     while url:
@@ -41,6 +41,8 @@ def arm_collection(url, token):
         data = response.json()
         if not isinstance(data.get('value'), list):
             raise RuntimeError('ARM inventory response has no value array')
+        if page_observer is not None:
+            page_observer(url, response, data)
         items.extend(data['value'])
         url = data.get('nextLink')
     return items

@@ -11,6 +11,7 @@
 
 ### 2026-12-14
 
+- **improvement:** Add read-only paired ARM inventory capture with shared credentials, page request IDs and disputed SKU records to diagnose catalog discrepancies without refreshing production.
 - **fix:** Require explicit ARM region membership for catalog enumeration, refresh and reconciliation, and retain mismatched source locations in coverage evidence instead of trusting a server-side filter alone.
 - **fix:** Pre-extract catalog failure counts and printed SKU examples across whole bounded job logs so automated triage does not miss assertions before the log tail.
 - **fix:** Keep successful-workflow notifications from cancelling queued failure reviews; require positive runtime health before an operator refresh when Flex Resource Health is unknown.
@@ -461,6 +462,14 @@ Flex can return `Unknown` Resource Health; this is accepted only with a running
 app and a positive live `/health` response. Degraded/unavailable health blocks writes.
 The write is never retried automatically, and a fresh independent ARM comparison
 must pass afterward. Empty `region` preserves the existing full-refresh flow.
+
+For conflicting ARM observations, set `region` and `investigate_inventory=true`
+instead. This read-only mode captures the guard and operator paths concurrently
+with the exact same token/subscription, then repeats the guard after region
+discovery. Its `regional-refresh-evidence` artifact includes per-page request
+IDs, sanitized continuation metadata, response hashes and public L v5 SKU
+records. Subscription IDs, tokens and opaque continuation values are not retained.
+Investigation mode rejects an empty region or `refresh_region=true`.
 
 Ready regions also have bounded inventory reconciliation at 30 minutes past
 each hour: at most eight regions checked and two selected for pricing refresh.

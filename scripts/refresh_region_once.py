@@ -24,11 +24,12 @@ def az_json(*args):
     ))
 
 
-def snapshot(region, subscription, token):
+def snapshot(region, subscription, token, page_observer=None):
     catalog = fetch_served_catalog(region)
     location_mismatches = []
     enumerated = fetch_enumerated_skus(
-        region, subscription, token, diagnostics=location_mismatches)
+        region, subscription, token, diagnostics=location_mismatches,
+        **({"page_observer": page_observer} if page_observer is not None else {}))
     result = coverage_evidence(region, catalog, enumerated)
     result["sourceLocationMismatches"] = location_mismatches
     return result

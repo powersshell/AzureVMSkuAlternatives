@@ -122,7 +122,7 @@ def write_diagnostics(path, records):
     }, indent=2) + "\n", encoding="utf-8")
 
 
-def fetch_enumerated_skus(location, subscription_id, token, diagnostics=None):
+def fetch_enumerated_skus(location, subscription_id, token, diagnostics=None, page_observer=None):
     """Every deployable VM size Azure enumerates in the region."""
     location_filter = urllib.parse.quote("location eq '{}'".format(location))
     url = (
@@ -130,7 +130,9 @@ def fetch_enumerated_skus(location, subscription_id, token, diagnostics=None):
         "?api-version={}&$filter={}".format(ARM_BASE, subscription_id, SKUS_API_VERSION, location_filter)
     )
     names = set()
-    for sku in arm_collection(url, token):
+    collection = (arm_collection(url, token, page_observer=page_observer)
+                  if page_observer is not None else arm_collection(url, token))
+    for sku in collection:
         if sku.get("resourceType") != "virtualMachines":
             continue
         name = sku.get("name")

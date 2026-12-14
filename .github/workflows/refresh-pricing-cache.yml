@@ -11,6 +11,10 @@ on:
         description: "After healthy telemetry is confirmed, refresh this region once and verify coverage"
         type: boolean
         default: false
+      investigate_inventory:
+        description: "Read-only paired ARM page capture for the selected region (cannot combine with refresh)"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -30,6 +34,15 @@ jobs:
       FUNCTION_APP: vmsku-api-func-cus
       WORKSPACE: vmsku-alternatives-webapp-logs
     steps:
+      - name: Validate investigation mode
+        if: inputs.investigate_inventory
+        shell: bash
+        env:
+          REGION: ${{ inputs.region }}
+          REFRESH_REGION: ${{ inputs.refresh_region }}
+        run: |
+          test -n "$REGION"
+          test "$REFRESH_REGION" != "true"
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
@@ -47,11 +60,17 @@ jobs:
         env:
           REGION: ${{ inputs.region }}
           REFRESH_REGION: ${{ inputs.refresh_region }}
+          INVESTIGATE_INVENTORY: ${{ inputs.investigate_inventory }}
           AZURE_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
         run: |
           set -euo pipefail
           az extension add --name log-analytics --only-show-errors
           args=(--region "$REGION")
+          if [ "$INVESTIGATE_INVENTORY" = "true" ]; then
+            test "$REFRESH_REGION" != "true"
+            python scripts/investigate_catalog_inventory.py "${args[@]}"
+            exit 0
+          fi
           if [ "$REFRESH_REGION" = "true" ]; then args+=(--refresh); fi
           python scripts/refresh_region_once.py "${args[@]}"
       - name: Retain regional evidence
