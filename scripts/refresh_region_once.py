@@ -25,10 +25,13 @@ def az_json(*args):
 
 
 def snapshot(region, subscription, token):
-    return coverage_evidence(
-        region, fetch_served_catalog(region),
-        fetch_enumerated_skus(region, subscription, token),
-    )
+    catalog = fetch_served_catalog(region)
+    location_mismatches = []
+    enumerated = fetch_enumerated_skus(
+        region, subscription, token, diagnostics=location_mismatches)
+    result = coverage_evidence(region, catalog, enumerated)
+    result["sourceLocationMismatches"] = location_mismatches
+    return result
 
 
 def main():

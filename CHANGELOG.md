@@ -2,6 +2,7 @@
 
 ## 2026-12-14
 
+- **fix:** Require explicit ARM region membership for catalog enumeration, refresh and reconciliation, and retain mismatched source locations in coverage evidence instead of trusting a server-side filter alone.
 - **fix:** Pre-extract catalog failure counts and printed SKU examples across whole bounded job logs so automated triage does not miss assertions before the log tail.
 - **fix:** Keep successful-workflow notifications from cancelling queued failure reviews; require positive runtime health before an operator refresh when Flex Resource Health is unknown.
 - **fix:** Reconcile ready-region SKU inventories hourly with bounded scans and durable rotation; serialize refresh writers with a shared Table lease to prevent overlapping catalog updates.

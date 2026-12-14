@@ -9,6 +9,7 @@ import sys
 import os
 import importlib
 import types
+import re
 from contextlib import nullcontext
 
 # Import specific functions from function_app without triggering azure.functions import.
@@ -320,8 +321,17 @@ class TestPublicRegions:
             return types.SimpleNamespace(ok=True, json=lambda: {
                 'value': [{
                     'name': f'Standard_D{pages}s_v5', 'resourceType': 'virtualMachines',
+                    'locations': ['BELGIUMCENTRAL'],
                     'capabilities': [{'name': 'vCPUs', 'value': '2'},
                                      {'name': 'MemoryGB', 'value': '8'}],
+                }, {
+                    'name': 'Standard_Foreign', 'resourceType': 'virtualMachines',
+                    'locations': ['eastus'],
+                }, {
+                    'name': 'Standard_Unknown', 'resourceType': 'virtualMachines',
+                }, {
+                    'name': 'Standard_D2s_v5_Promo', 'resourceType': 'virtualMachines',
+                    'locations': ['belgiumcentral'],
                 }],
                 **({'nextLink': 'https://management.azure.com/second'} if pages % 2 else {}),
             })
@@ -339,12 +349,17 @@ class TestPublicRegions:
         monkeypatch.setattr(app, 'fetch_bulk_region_pricing', lambda *a, **k: {})
         count, _ = app.refresh_region('belgiumcentral', 'subscription', 'token', table)
         assert count == 2
+        assert {key[1] for key in table.rows} == {'Standard_D1s_v5', 'Standard_D2s_v5'}
         assert len(app.get_vm_skus_for_location('subscription', 'belgiumcentral', 'token')) == 2
         assert pages == 4
 
-    def test_empty_compute_response_preserves_previous_cache(self, monkeypatch):
+    @pytest.mark.parametrize('skus', [
+        [],
+        [{'name': 'Standard_Foreign', 'resourceType': 'virtualMachines', 'locations': ['eastus']}],
+    ])
+    def test_empty_compute_response_preserves_previous_cache(self, monkeypatch, skus):
         import function_app as app
-        monkeypatch.setattr(app, 'arm_collection', lambda *args: [])
+        monkeypatch.setattr(app, 'arm_collection', lambda *args: skus)
         monkeypatch.setattr(app, 'fetch_bulk_region_pricing',
                             lambda *args, **kwargs: pytest.fail('Empty Compute must not fetch pricing'))
         count, coverage = app.refresh_region('belgiumcentral', 'subscription', 'token', object())
@@ -395,6 +410,10 @@ class TestPublicRegions:
 
 @pytest.mark.unit
 class TestSkuCatalogReconciliation:
+    @staticmethod
+    def sku(name, region):
+        return {'name': name, 'resourceType': 'virtualMachines', 'locations': [region]}
+
     @pytest.fixture
     def setup_reconciliation(self, monkeypatch):
         import function_app as app
@@ -452,11 +471,12 @@ class TestSkuCatalogReconciliation:
         def get(url, **kwargs):
             urls.append(url)
             second = url == 'https://management.azure.com/second'
+            region = 'swedencentral' if second else re.search(r"location eq '([^']+)'", url).group(1)
             payload = {'value': [
-                {'name': 'Standard_L2s_v5' if second else 'Standard_D2s_v5',
-                 'resourceType': 'virtualMachines'},
-                {'name': 'Standard_Ignore_Promo', 'resourceType': 'virtualMachines'},
-                {'name': 'Standard_NotAVm', 'resourceType': 'disks'},
+                self.sku('Standard_L2s_v5' if second else 'Standard_D2s_v5', region.upper()),
+                self.sku('Standard_Ignore_Promo', region),
+                {**self.sku('Standard_NotAVm', region), 'resourceType': 'disks'},
+                self.sku('Standard_Foreign', 'anotherregion'),
             ]}
             if "location eq 'swedencentral'" in url:
                 payload['nextLink'] = 'https://management.azure.com/second'
@@ -487,7 +507,7 @@ class TestSkuCatalogReconciliation:
             'PartitionKey': 'eastus', 'RowKey': 'Standard_D4s_v5', 'name': 'Standard_D4s_v5',
         })
         monkeypatch.setattr(app, 'get_vm_skus_for_location', lambda *args: [
-            {'name': 'Standard_D2s_v5'}, {'name': 'Standard_D2s_v5_Promo'},
+            self.sku('Standard_D2s_v5', args[1]), self.sku('Standard_D2s_v5_Promo', args[1]),
         ])
         monkeypatch.setattr(app, 'refresh_region', lambda *args: pytest.fail('No regional refresh'))
         monkeypatch.setattr(app, 'fetch_network_bandwidth', lambda: pytest.fail('No enrichment fetch'))
@@ -514,7 +534,7 @@ class TestSkuCatalogReconciliation:
 
         def fetch(subscription, region, token):
             checked.append(region)
-            return [{'name': 'Standard_L2s_v5' if missing else 'Standard_D2s_v5'}]
+            return [self.sku('Standard_L2s_v5' if missing else 'Standard_D2s_v5', region)]
 
         monkeypatch.setattr(app, 'get_vm_skus_for_location', fetch)
         for targets in expected:
@@ -526,7 +546,7 @@ class TestSkuCatalogReconciliation:
                            ['eastus', 'swedencentral', 'westus', 'eastus'])
         assert all(row['lastAttempt'] for row in region_table.rows.values())
 
-    @pytest.mark.parametrize('failure', ['page', 'empty', 'cache'])
+    @pytest.mark.parametrize('failure', ['page', 'empty', 'off-region', 'cache'])
     def test_failed_checks_surface_and_advance_without_touching_ready_cache(
             self, monkeypatch, setup_reconciliation, failure):
         app, catalog, region_table, sku_table = setup_reconciliation
@@ -545,7 +565,9 @@ class TestSkuCatalogReconciliation:
             monkeypatch.setattr(app.requests, 'get', get)
         else:
             monkeypatch.setattr(app, 'get_vm_skus_for_location',
-                                lambda *args: [] if failure == 'empty' else [{'name': 'Standard_L2s_v5'}])
+                                lambda *args: [] if failure == 'empty' else [
+                                    self.sku('Standard_L2s_v5',
+                                             'anotherregion' if failure == 'off-region' else args[1])])
             if failure == 'cache':
                 monkeypatch.setattr(sku_table, 'query_entities',
                                     lambda **kw: (_ for _ in ()).throw(RuntimeError('Storage unavailable')))
@@ -564,7 +586,7 @@ class TestSkuCatalogReconciliation:
             self, monkeypatch, setup_reconciliation):
         app, _, region_table, _ = setup_reconciliation
         monkeypatch.setattr(app, 'get_vm_skus_for_location',
-                            lambda *args: [{'name': 'Standard_L2s_v5'}])
+                            lambda *args: [self.sku('Standard_L2s_v5', args[1])])
         monkeypatch.setattr(region_table, 'upsert_entity',
                             lambda *args: (_ for _ in ()).throw(RuntimeError('Cannot persist progress')))
         monkeypatch.setattr(app, 'refresh_region', lambda *args: pytest.fail('No undurable refresh'))
@@ -577,7 +599,7 @@ class TestSkuCatalogReconciliation:
         app, _, region_table, _ = setup_reconciliation
         monkeypatch.setattr(app, 'SKU_RECONCILE_CHECK_LIMIT', 1)
         monkeypatch.setattr(app, 'get_vm_skus_for_location',
-                            lambda *args: [{'name': 'Standard_L2s_v5'}])
+                            lambda *args: [self.sku('Standard_L2s_v5', args[1])])
         refreshed = []
 
         def refresh(region, *args):
@@ -603,7 +625,7 @@ class TestSkuCatalogReconciliation:
         app, _, _, _ = setup_reconciliation
         monkeypatch.setattr(app, 'SKU_RECONCILE_CHECK_LIMIT', 1)
         monkeypatch.setattr(app, 'get_vm_skus_for_location',
-                            lambda *args: [{'name': 'Standard_L2s_v5'}])
+                            lambda *args: [self.sku('Standard_L2s_v5', args[1])])
         monkeypatch.setattr(app, 'refresh_region',
                             lambda *args: (2, {'region': 'eastus', 'totalSkus': 2, 'paygLinux': 2}))
         monkeypatch.setattr(app, '_record_region_outcome', lambda *args: None)
@@ -1687,7 +1709,7 @@ class TestTemporaryDisks:
         ]
         skus = []
         for name, caps, _ in cases:
-            skus.append({'name': name, 'resourceType': 'virtualMachines', 'capabilities': [
+            skus.append({'name': name, 'resourceType': 'virtualMachines', 'locations': ['eastus'], 'capabilities': [
                 {'name': k, 'value': v} for k, v in {
                     'vCPUs': '4', 'MemoryGB': '16', 'HyperVGenerations': 'V1,V2', **caps
                 }.items()

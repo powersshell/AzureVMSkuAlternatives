@@ -109,6 +109,24 @@ def test_arm_pagination_complete_or_error_and_credentials_stay_on_origin(monkeyp
         catalog.arm_collection(start, 'token')
 
 
+@pytest.mark.parametrize('overrides,expected', [
+    ({'locations': ['eastus', 'CaNaDaCeNtRaL']}, True),
+    ({'locations': ['eastus']}, False),
+    ({'locations': None}, False),
+    ({'locations': 'canadacentral'}, False),
+    ({'locations': [None, 42]}, False),
+    ({'resourceType': 'disks'}, False),
+    ({'name': 'Standard_D2s_v5_Promo'}, False),
+    ({'name': ''}, False),
+])
+def test_vm_sku_requires_explicit_region_membership(overrides, expected):
+    sku = {
+        'name': 'Standard_D2s_v5', 'resourceType': 'virtualMachines',
+        'locations': ['canadacentral'], **overrides,
+    }
+    assert catalog.is_vm_sku_for_region(sku, 'CANADACENTRAL') is expected
+
+
 @pytest.mark.parametrize('skus, active', [
     ([], False),
     ([{'resourceType': 'disks', 'name': 'disk', 'locations': ['futureeast']}], False),
@@ -118,6 +136,8 @@ def test_arm_pagination_complete_or_error_and_credentials_stay_on_origin(monkeyp
        'locations': ['futureeast']}], True),
     ([{'resourceType': 'virtualMachines', 'name': 'Standard_D2s_v5',
        'locations': ['FutureEast']}], True),
+    ([{'resourceType': 'virtualMachines', 'name': 'Standard_D2s_v5_Promo',
+       'locations': ['futureeast']}], False),
 ])
 def test_announced_region_uses_compute_when_arm_location_is_not_visible(monkeypatch, skus, active):
     def get(url, **kwargs):

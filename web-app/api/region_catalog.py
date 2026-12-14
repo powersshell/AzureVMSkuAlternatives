@@ -46,6 +46,19 @@ def arm_collection(url, token):
     return items
 
 
+def is_vm_sku_for_region(sku: dict, region: str) -> bool:
+    """Require explicit regional membership even on filtered ARM continuations."""
+    name = sku.get('name')
+    locations = sku.get('locations')
+    return (
+        sku.get('resourceType') == 'virtualMachines'
+        and isinstance(name, str) and bool(name) and not name.endswith('_Promo')
+        and isinstance(locations, list)
+        and any(isinstance(location, str) and location.lower() == region.lower()
+                for location in locations)
+    )
+
+
 class _RegionTableParser(HTMLParser):
     """Read the first programmatic-name table, not repeated geography tabs."""
 
@@ -157,9 +170,7 @@ def discover_public_regions(subscription_id, token):
             token,
         )
         # Location visibility varies by identity; verify newly offered VM catalogs directly.
-        if any(sku.get('resourceType') == 'virtualMachines' and sku.get('name')
-               and slug in (location.lower() for location in sku.get('locations', []))
-               for sku in skus):
+        if any(is_vm_sku_for_region(sku, slug) for sku in skus):
             entry['lifecycle'] = 'active'
             entry['computeVisible'] = True
     return sorted(regions.values(), key=lambda entry: entry['displayName'])

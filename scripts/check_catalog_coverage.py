@@ -45,7 +45,7 @@ import urllib.parse
 import urllib.request
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'web-app' / 'api'))
-from region_catalog import arm_collection, discover_public_regions
+from region_catalog import arm_collection, discover_public_regions, is_vm_sku_for_region
 
 API_BASE = "https://vmsku-api-func-cus.azurewebsites.net/api"
 ARM_BASE = "https://management.azure.com"
@@ -122,7 +122,7 @@ def write_diagnostics(path, records):
     }, indent=2) + "\n", encoding="utf-8")
 
 
-def fetch_enumerated_skus(location, subscription_id, token):
+def fetch_enumerated_skus(location, subscription_id, token, diagnostics=None):
     """Every deployable VM size Azure enumerates in the region."""
     location_filter = urllib.parse.quote("location eq '{}'".format(location))
     url = (
@@ -135,7 +135,12 @@ def fetch_enumerated_skus(location, subscription_id, token):
             continue
         name = sku.get("name")
         if name and not name.endswith(EXCLUDED_SUFFIXES):
-            names.add(name)
+            advertised = sku.get("locations") or []
+            if diagnostics is not None and location.casefold() not in {
+                    value.casefold() for value in advertised if isinstance(value, str)}:
+                diagnostics.append({"name": name, "advertisedLocations": advertised})
+            if is_vm_sku_for_region(sku, location):
+                names.add(name)
     return names
 
 
@@ -177,8 +182,12 @@ def main():
                 try:
                     catalog = fetch_served_catalog(location)
                     served = {row["name"] for row in catalog.get("skus", []) if row.get("name")}
-                    enumerated = fetch_enumerated_skus(location, subscription_id, token)
-                    records.append(coverage_evidence(location, catalog, enumerated))
+                    location_mismatches = []
+                    enumerated = fetch_enumerated_skus(
+                        location, subscription_id, token, diagnostics=location_mismatches)
+                    record = coverage_evidence(location, catalog, enumerated)
+                    record["sourceLocationMismatches"] = location_mismatches
+                    records.append(record)
                     missing = enumerated - served
                     if not enumerated or not served or len(missing) > args.max_missing:
                         failures += 1
@@ -201,12 +210,16 @@ def main():
     try:
         catalog = fetch_served_catalog(location)
         served = {row["name"] for row in catalog.get("skus", []) if row.get("name")}
-        enumerated = fetch_enumerated_skus(location, subscription_id, token)
+        location_mismatches = []
+        enumerated = fetch_enumerated_skus(
+            location, subscription_id, token, diagnostics=location_mismatches)
     except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError) as exc:
         print("ERROR: could not complete the check: {}".format(exc))
         return 2
     if args.diagnostics:
-        write_diagnostics(args.diagnostics, [coverage_evidence(location, catalog, enumerated)])
+        record = coverage_evidence(location, catalog, enumerated)
+        record["sourceLocationMismatches"] = location_mismatches
+        write_diagnostics(args.diagnostics, [record])
 
     if not served:
         print("ERROR: /api/grid returned no sizes for {}.".format(location))

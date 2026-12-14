@@ -11,6 +11,7 @@
 
 ### 2026-12-14
 
+- **fix:** Require explicit ARM region membership for catalog enumeration, refresh and reconciliation, and retain mismatched source locations in coverage evidence instead of trusting a server-side filter alone.
 - **fix:** Pre-extract catalog failure counts and printed SKU examples across whole bounded job logs so automated triage does not miss assertions before the log tail.
 - **fix:** Keep successful-workflow notifications from cancelling queued failure reviews; require positive runtime health before an operator refresh when Flex Resource Health is unknown.
 - **fix:** Reconcile ready-region SKU inventories hourly with bounded scans and durable rotation; serialize refresh writers with a shared Table lease to prevent overlapping catalog updates.
@@ -448,7 +449,10 @@ assignment, merges or deployments are granted. Setup pagination stops at ten
 pages of 20; a capped inventory or unexamined evidence must be reported as incomplete.
 
 The catalog guard retains full missing-name sets and cache timestamps in the
-`catalog-coverage` Actions artifact for 14 days. The manual **Refresh Pricing
+`catalog-coverage` Actions artifact for 14 days. Guard and runtime share explicit
+SKU region-membership validation, including continuation pages. Artifacts also
+retain `sourceLocationMismatches` (SKU names and advertised regions) so a foreign
+record can be distinguished from an actual missing in-region size. The manual **Refresh Pricing
 Cache** workflow accepts an optional `region` for diagnostics only. Enable
 `refresh_region` to allow a single targeted refresh after resource health,
 stored status and recent successful regional telemetry are checked. Evidence

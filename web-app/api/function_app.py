@@ -22,6 +22,7 @@ from azure.data.tables import TableServiceClient, EntityProperty, EdmType
 from azure.identity import DefaultAzureCredential
 from region_catalog import (
     REGION_TABLE, arm_collection, read_catalog, sync_catalog, record_refresh, refresh_targets,
+    is_vm_sku_for_region,
 )
 
 # Create the Function App instance
@@ -1886,7 +1887,7 @@ def _sku_reconciliation_targets(catalog, region_table, table_client, subscriptio
         missing, error = set(), ''
         try:
             skus = get_vm_skus_for_location(subscription_id, region, token)
-            names = {sku['name'] for sku in skus if not sku['name'].endswith('_Promo')}
+            names = {sku['name'] for sku in skus if is_vm_sku_for_region(sku, region)}
             if not names:
                 raise RuntimeError('Compute returned no non-promo VM sizes')
             cached = {
@@ -3228,7 +3229,7 @@ def get_vm_skus_for_location(subscription_id: str, location: str, access_token: 
     url = f"https://management.azure.com/subscriptions/{subscription_id}/providers/Microsoft.Compute/skus?api-version={api_version}&$filter=location eq '{location}'"
 
     vm_skus = [sku for sku in arm_collection(url, access_token)
-               if sku.get('resourceType') == 'virtualMachines']
+               if is_vm_sku_for_region(sku, location)]
 
     logging.info(f'Found {len(vm_skus)} VM SKUs')
     return vm_skus
@@ -4381,10 +4382,7 @@ def refresh_region(region: str, subscription_id: str, token: str, table_client, 
     api_version = '2021-07-01'
     url = f"https://management.azure.com/subscriptions/{subscription_id}/providers/Microsoft.Compute/skus?api-version={api_version}&$filter=location eq '{region}'"
     
-    skus = [s for s in arm_collection(url, token) if s.get('resourceType') == 'virtualMachines']
-    
-    # Filter out Promo SKUs — identical hardware to base SKU, adds noise without value
-    skus = [s for s in skus if not s.get('name', '').endswith('_Promo')]
+    skus = [s for s in arm_collection(url, token) if is_vm_sku_for_region(s, region)]
     if not skus:
         logging.warning('Compute returned no VM sizes for %s; preserving any cached rows', region)
         return 0, _compute_region_coverage(region, [])

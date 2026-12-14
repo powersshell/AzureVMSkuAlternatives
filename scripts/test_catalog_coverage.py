@@ -8,6 +8,24 @@ import check_catalog_coverage as coverage
 
 
 class CoverageEvidenceTests(unittest.TestCase):
+    def test_foreign_region_records_are_excluded_but_retained_as_source_evidence(self):
+        mismatches = []
+        rows = [
+            {"resourceType": "virtualMachines", "name": "Standard_D2s_v5",
+             "locations": ["CanadaCentral"]},
+            {"resourceType": "virtualMachines", "name": "Standard_L96as_v5",
+             "locations": ["eastus"]},
+            {"resourceType": "virtualMachines", "name": "Standard_D2s_v5_Promo",
+             "locations": ["canadacentral"]},
+        ]
+        with patch.object(coverage, "arm_collection", return_value=rows):
+            names = coverage.fetch_enumerated_skus(
+                "canadacentral", "subscription", "token", diagnostics=mismatches)
+        self.assertEqual(names, {"Standard_D2s_v5"})
+        self.assertEqual(mismatches, [{
+            "name": "Standard_L96as_v5", "advertisedLocations": ["eastus"]
+        }])
+
     def test_retains_every_missing_name_and_cache_timestamp(self):
         names = {f"Standard_D{i}s_v7" for i in range(20)}
         result = coverage.coverage_evidence(
