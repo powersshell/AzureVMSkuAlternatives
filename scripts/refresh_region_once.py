@@ -58,6 +58,7 @@ def main():
                          f"https://management.azure.com{app_id}/providers/"
                          "Microsoft.ResourceHealth/availabilityStatuses/current?api-version=2024-02-01")
         report["resourceHealth"] = health.get("properties", {}).get("availabilityState")
+        report["serviceHealth"] = fetch_json(f"{API_BASE}/health").get("status")
         report["before"] = snapshot(args.region, subscription, token)
         regions = fetch_json(f"{API_BASE}/regions")["regions"]
         status = next((r for r in regions if r["name"] == args.region), None)
@@ -88,8 +89,10 @@ def main():
         print(json.dumps(report, indent=2), flush=True)
         if not args.refresh:
             return 0
-        if report["functionState"] != "Running" or report["resourceHealth"] != "Available":
-            raise RuntimeError("Function is not running and available; refusing refresh.")
+        if (report["functionState"] != "Running"
+                or report["resourceHealth"] not in {"Available", "Unknown"}
+                or report["serviceHealth"] != "healthy"):
+            raise RuntimeError("Function health does not permit a refresh.")
         if status.get("dataStatus") != "ready" or not report["refreshTelemetry"]:
             raise RuntimeError("Healthy prior refresh evidence is unavailable; inspect before refreshing.")
         latest = report["refreshTelemetry"][0]

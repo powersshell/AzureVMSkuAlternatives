@@ -50,3 +50,16 @@ test("ten full pages are explicitly incomplete, not silently truncated", async (
   assert.equal(inventory.complete, false);
   assert.equal(inventory.runs.length, 200);
 });
+
+test("success notifications cannot displace failure or manual reviews", () => {
+  const expression = workflow.match(/group: review-actions-failures-\$\{\{ (.+) \}\}/)[1];
+  const group = new Function("github", "contains", "fromJSON", `return ${expression}`);
+  const suffix = (event, conclusion, id) => group({
+    event_name: event, run_id: id, event: { workflow_run: { conclusion } }
+  }, (values, value) => values.includes(value), JSON.parse);
+  assert.equal(suffix("workflow_run", "failure", 1), "active");
+  assert.equal(suffix("workflow_run", "timed_out", 2), "active");
+  assert.equal(suffix("workflow_dispatch", undefined, 3), "active");
+  assert.equal(suffix("workflow_run", "success", 4), 4);
+  assert.equal(suffix("workflow_run", "skipped", 5), 5);
+});

@@ -2,6 +2,7 @@
 
 ## 2026-12-14
 
+- **fix:** Keep successful-workflow notifications from cancelling queued failure reviews; require positive runtime health before an operator refresh when Flex Resource Health is unknown.
 - **fix:** Reconcile ready-region SKU inventories hourly with bounded scans and durable rotation; serialize refresh writers with a shared Table lease to prevent overlapping catalog updates.
 - **improvement:** Collect the reviewer's bounded seven-day run inventory deterministically, retaining successful runs for recovery checks instead of relying on the agent to paginate.
 - **fix:** Read Flex Consumption runtime state directly from ARM during regional diagnostics.

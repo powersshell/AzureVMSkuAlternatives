@@ -7,6 +7,12 @@ from unittest.mock import patch
 import refresh_region_once as refresh
 
 
+def public_response(url):
+    if url.endswith("/health"):
+        return {"status": "healthy"}
+    return {"regions": [{"name": "swedencentral", "dataStatus": "ready"}]}
+
+
 class RegionalRefreshTests(unittest.TestCase):
     def test_write_once_then_verify_independent_inventory(self):
         self.check_write()
@@ -14,12 +20,21 @@ class RegionalRefreshTests(unittest.TestCase):
     def test_timeout_preserves_uncertain_attempt_without_replay(self):
         self.check_write(TimeoutError("response timed out"))
 
-    def check_write(self, error=None):
+    def test_unknown_resource_health_requires_positive_runtime_health(self):
+        self.check_write(resource_health="Unknown")
+
+    def test_unavailable_resource_blocks_write_even_with_healthy_runtime(self):
+        self.check_write(resource_health="Unavailable")
+
+    def test_unhealthy_runtime_blocks_write_even_with_available_resource(self):
+        self.check_write(service_health="unhealthy")
+
+    def check_write(self, error=None, resource_health="Available", service_health="healthy"):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "evidence.json"
             responses = [
                 {"properties": {"state": "Running"}},
-                {"properties": {"availabilityState": "Available"}},
+                {"properties": {"availabilityState": resource_health}},
                 {"customerId": "workspace"},
                 [{"status": "ok"}],
                 {"functionKeys": {"default": "test-key"}},
@@ -31,26 +46,38 @@ class RegionalRefreshTests(unittest.TestCase):
                     patch.object(refresh, "get_subscription_id", return_value="subscription"), \
                     patch.object(refresh, "az_json", side_effect=responses), \
                     patch.object(refresh, "snapshot", side_effect=snapshots) as snapshot, \
-                    patch.object(refresh, "fetch_json", return_value={
-                        "regions": [{"name": "swedencentral", "dataStatus": "ready"}]
-                    }), \
+                    patch.object(refresh, "fetch_json", side_effect=lambda url: (
+                        {"status": service_health} if url.endswith("/health")
+                        else public_response(url)
+                    )), \
                     patch.object(refresh.urllib.request, "urlopen", side_effect=error) as post, \
                     patch.object(refresh.json, "load", return_value={"status": "success"}):
-                if error:
+                blocked = resource_health == "Unavailable" or service_health != "healthy"
+                if blocked:
+                    with self.assertRaisesRegex(RuntimeError, "health does not permit"):
+                        refresh.main()
+                elif error:
                     with self.assertRaises(TimeoutError):
                         refresh.main()
                 else:
                     self.assertEqual(refresh.main(), 0)
-                post.assert_called_once()
-                self.assertEqual(post.call_args.args[0].method, "POST")
-                self.assertEqual(snapshot.call_count, 1 if error else 2)
+                if blocked:
+                    post.assert_not_called()
+                else:
+                    post.assert_called_once()
+                    self.assertEqual(post.call_args.args[0].method, "POST")
+                self.assertEqual(snapshot.call_count, 1 if error or blocked else 2)
             evidence = json.loads(path.read_text())
-            self.assertTrue(evidence["refreshAttempted"])
             self.assertNotIn("test-key", path.read_text())
-            if error:
+            if blocked:
+                self.assertNotIn("refreshAttempted", evidence)
+                self.assertNotIn("after", evidence)
+            elif error:
+                self.assertTrue(evidence["refreshAttempted"])
                 self.assertEqual(evidence["errorType"], "TimeoutError")
                 self.assertNotIn("after", evidence)
             else:
+                self.assertTrue(evidence["refreshAttempted"])
                 self.assertEqual(evidence["after"]["missing"], [])
 
     def run_refresh(self, missing, telemetry):
@@ -69,9 +96,7 @@ class RegionalRefreshTests(unittest.TestCase):
                 patch.object(refresh, "get_subscription_id", return_value="subscription"), \
                 patch.object(refresh, "az_json", side_effect=responses) as az, \
                 patch.object(refresh, "snapshot", return_value={"missing": missing}), \
-                patch.object(refresh, "fetch_json", return_value={
-                    "regions": [{"name": "swedencentral", "dataStatus": "ready"}]
-                }), \
+                patch.object(refresh, "fetch_json", side_effect=public_response), \
                 patch.object(refresh.urllib.request, "urlopen") as post:
             if telemetry:
                 self.assertEqual(refresh.main(), 0)

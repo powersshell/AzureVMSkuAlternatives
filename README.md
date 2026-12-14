@@ -11,6 +11,7 @@
 
 ### 2026-12-14
 
+- **fix:** Keep successful-workflow notifications from cancelling queued failure reviews; require positive runtime health before an operator refresh when Flex Resource Health is unknown.
 - **fix:** Reconcile ready-region SKU inventories hourly with bounded scans and durable rotation; serialize refresh writers with a shared Table lease to prevent overlapping catalog updates.
 - **improvement:** Collect the reviewer's bounded seven-day run inventory deterministically, retaining successful runs for recovery checks instead of relying on the agent to paginate.
 - **fix:** Read Flex Consumption runtime state directly from ARM during regional diagnostics.
@@ -376,7 +377,9 @@ azure-vm-sku-alternatives/
 [Review Actions Failures](https://github.com/powersshell/AzureVMSkuAlternatives/actions/workflows/review-actions-failures.lock.yml)
 runs on GitHub-hosted runners after a monitored **main-branch workflow fails or
 times out**, at **8 AM and 4 PM America/Denver** for follow-up, and by manual
-dispatch. GitHub may delay scheduled runs. A read-only setup job collects up to
+dispatch. Successful-workflow notifications use separate concurrency groups so
+they cannot displace a queued failure review. GitHub may delay scheduled runs.
+A read-only setup job collects up to
 200 completed main-branch runs from the last seven days, including successes for
 recovery checks; the agent also checks the triggering run and previously reported unresolved
 failures, explicitly reporting any scan limits. The event allowlist covers all
@@ -444,6 +447,8 @@ Cache** workflow accepts an optional `region` for diagnostics only. Enable
 `refresh_region` to allow a single targeted refresh after resource health,
 stored status and recent successful regional telemetry are checked. Evidence
 is captured before the write; missing telemetry or failed ingestion blocks it.
+Flex can return `Unknown` Resource Health; this is accepted only with a running
+app and a positive live `/health` response. Degraded/unavailable health blocks writes.
 The write is never retried automatically, and a fresh independent ARM comparison
 must pass afterward. Empty `region` preserves the existing full-refresh flow.
 

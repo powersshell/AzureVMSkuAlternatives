@@ -41,7 +41,7 @@ runs-on-slim: ubuntu-latest
 timeout-minutes: 20
 max-turns: 60
 concurrency:
-  group: review-actions-failures
+  group: review-actions-failures-${{ github.event_name == 'workflow_run' && !contains(fromJSON('["failure","timed_out"]'), github.event.workflow_run.conclusion) && github.run_id || 'active' }}
   cancel-in-progress: false
 network:
   allowed: []
