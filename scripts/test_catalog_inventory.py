@@ -75,6 +75,7 @@ class PairedInventoryTests(unittest.TestCase):
                     patch.object(inventory.guard, "_run_az", return_value="sub"), \
                     patch.object(inventory, "discover_public_regions",
                                  return_value=[{"name": "canadacentral", "lifecycle": "active"}]), \
+                    patch.object(inventory, "reconciliation_telemetry", return_value=[]), \
                     patch.object(inventory, "capture", side_effect=lambda region, sub, token, caller: {
                         "caller": caller, "pages": [], "coverage": {"missing": []}
                     }) as capture:

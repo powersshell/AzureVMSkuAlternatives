@@ -35,6 +35,33 @@ def sku_record(sku):
     ) if key in sku}
 
 
+def reconciliation_telemetry(region):
+    workspace = operator.az_json(
+        "monitor", "log-analytics", "workspace", "show",
+        "--resource-group", operator.RESOURCE_GROUP, "--workspace-name", operator.WORKSPACE)
+    query = (
+        "AppTraces | where TimeGenerated > ago(3h) "
+        f"| where AppRoleName == '{operator.FUNCTION_APP}' "
+        "| extend p=parse_json(Message) "
+        "| where p.event_type in ('sku_catalog_reconciliation', "
+        "'sku_reconciliation_selection', 'sku_reconciliation_refresh_run', 'sku_refresh_region') "
+        f"| where tostring(p.region) == '{region}' or "
+        "p.event_type in ('sku_reconciliation_selection', 'sku_reconciliation_refresh_run') "
+        "| project TimeGenerated, eventType=tostring(p.event_type), region=tostring(p.region), "
+        "status=tostring(p.status), missingSkuCount=toint(p.missingSkuCount), "
+        "missingSkuSample=p.missingSkuSample, refreshTargets=toint(p.refreshTargets), "
+        "totalSkus=toint(p.totalSkus), updatedSkus=toint(p.updatedSkus), "
+        "regionsRequested=toint(p.regionsRequested), regionsCompleted=toint(p.regionsCompleted), "
+        "regionsOk=toint(p.regionsOk), regionsFailed=p.regionsFailed, "
+        "regionsUnpriced=p.regionsUnpriced, regionsMissing=p.regionsMissing, "
+        "regionsEmpty=p.regionsEmpty, reconciliationErrors=p.reconciliationErrors "
+        "| top 50 by TimeGenerated desc"
+    )
+    return operator.az_json(
+        "monitor", "log-analytics", "query", "--workspace", workspace["customerId"],
+        "--analytics-query", query, "--timespan", "PT3H")
+
+
 def capture(region, subscription, token, caller):
     result = {"region": region, "caller": caller, "startedAt": now(), "pages": []}
 
@@ -108,6 +135,8 @@ def main():
             raise RuntimeError("Target is absent from the independently discovered active regions.")
         # Reproduce all-regions setup, retaining identical credentials and request code.
         report["captures"].append(capture(args.region, subscription, token, "guard-after-discovery"))
+        save()
+        report["recentTelemetry"] = reconciliation_telemetry(args.region)
         save()
         failed = any("errorType" in row for row in report["captures"])
         print(json.dumps({
