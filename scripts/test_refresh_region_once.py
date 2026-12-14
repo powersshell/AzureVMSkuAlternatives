@@ -13,7 +13,7 @@ class RegionalRefreshTests(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         path = Path(directory.name) / "evidence.json"
         responses = [
-            {"id": "/sites/app", "state": "Running"},
+            {"properties": {"state": "Running"}},
             {"properties": {"availabilityState": "Available"}},
             {"customerId": "workspace"},
             telemetry,

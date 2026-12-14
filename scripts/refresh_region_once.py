@@ -49,11 +49,13 @@ def main():
         token, subscription = get_arm_token(), get_subscription_id()
         if not token or not subscription:
             raise RuntimeError("Azure credentials are unavailable.")
-        app = az_json("functionapp", "show", "--name", FUNCTION_APP,
-                      "--resource-group", RESOURCE_GROUP)
-        report["functionState"] = app["state"]
+        app_id = (f"/subscriptions/{subscription}/resourceGroups/{RESOURCE_GROUP}"
+                  f"/providers/Microsoft.Web/sites/{FUNCTION_APP}")
+        app = az_json("rest", "--method", "get", "--url",
+                      f"https://management.azure.com{app_id}?api-version=2024-04-01")
+        report["functionState"] = app["properties"]["state"]
         health = az_json("rest", "--method", "get", "--url",
-                         f"https://management.azure.com{app['id']}/providers/"
+                         f"https://management.azure.com{app_id}/providers/"
                          "Microsoft.ResourceHealth/availabilityStatuses/current?api-version=2024-02-01")
         report["resourceHealth"] = health.get("properties", {}).get("availabilityState")
         report["before"] = snapshot(args.region, subscription, token)
