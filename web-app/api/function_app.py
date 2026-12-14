@@ -9,11 +9,15 @@ import sys
 import time
 import re
 import math
+import uuid
 import requests
+from contextlib import contextmanager
 from typing import Dict, List, Optional
 from datetime import datetime, timezone, timedelta
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import azure.functions as func
+from azure.core import MatchConditions
+from azure.core.exceptions import ResourceExistsError, ResourceModifiedError, ResourceNotFoundError
 from azure.data.tables import TableServiceClient, EntityProperty, EdmType
 from azure.identity import DefaultAzureCredential
 from region_catalog import (
@@ -27,6 +31,9 @@ app = func.FunctionApp()
 HISTORY_TABLE = "vmskuhistory"
 HISTORY_RETENTION_DAYS = 365
 RETAIL_PRICING_VERSION = '2023-01-01-preview'
+SKU_RECONCILE_CHECK_LIMIT = 8
+SKU_RECONCILE_REFRESH_LIMIT = 2
+SKU_REFRESH_LEASE_HOURS = 2
 SAVINGS_PLAN_FIELDS = {
     f'sp{term}Year{period}{os_suffix}': f'sp{term}Year{period}USD{os_suffix}'
     for term in (1, 3)
@@ -1856,8 +1863,109 @@ def discover_regions(timer: func.TimerRequest) -> None:
     _run_sku_refresh(bootstrap_only=True)
 
 
-def _run_sku_refresh(bootstrap_only=False) -> None:
-    """Discover public regions and refresh all active or only uninitialized caches."""
+@app.timer_trigger(schedule="0 30 * * * *", arg_name="timer",
+                   run_on_startup=False, use_monitor=True)
+def reconcile_sku_catalog(timer: func.TimerRequest) -> None:
+    """Check a bounded rotating set of ready regions for newly published sizes."""
+    _run_sku_refresh(reconcile_only=True)
+
+
+def _sku_reconciliation_targets(catalog, region_table, table_client, subscription_id, token):
+    """Advance durable oldest-attempt-first progress, including failed checks."""
+    attempts = {
+        row['RowKey']: row.get('lastAttempt', '')
+        for row in region_table.query_entities(query_filter="PartitionKey eq 'sku-reconciliation'")
+    }
+    candidates = sorted(
+        (r['name'] for r in catalog['regions']
+         if r['lifecycle'] == 'active' and r['dataStatus'] == 'ready'),
+        key=lambda name: (attempts.get(name, ''), name),
+    )
+    targets, errors = [], []
+    for region in candidates[:SKU_RECONCILE_CHECK_LIMIT]:
+        missing, error = set(), ''
+        try:
+            skus = get_vm_skus_for_location(subscription_id, region, token)
+            names = {sku['name'] for sku in skus if not sku['name'].endswith('_Promo')}
+            if not names:
+                raise RuntimeError('Compute returned no non-promo VM sizes')
+            cached = {
+                row['RowKey'] for row in table_client.query_entities(
+                    query_filter="PartitionKey eq @region", parameters={'region': region},
+                    select=['RowKey'])
+            }
+            missing = names - cached
+        except Exception as exc:
+            error = f'{type(exc).__name__}: {exc}'
+            errors.append(region)
+            logging.exception('SKU catalog reconciliation failed for %s', region)
+        # A failed check must not starve later regions, nor masquerade as success.
+        region_table.upsert_entity({
+            'PartitionKey': 'sku-reconciliation', 'RowKey': region,
+            'lastAttempt': datetime.now(timezone.utc).isoformat(),
+            'error': error[:500], 'missingSkuCount': len(missing),
+        })
+        logging.info(json.dumps({
+            'event_type': 'sku_catalog_reconciliation', 'region': region,
+            'status': 'failed' if error else 'missing' if missing else 'equal',
+            'missingSkuCount': len(missing), 'missingSkuSample': sorted(missing)[:10],
+            'error': error[:500],
+        }))
+        if missing:
+            targets.append(region)
+            if len(targets) >= SKU_RECONCILE_REFRESH_LIMIT:
+                break
+    return targets, errors
+
+
+class SkuRefreshInProgressError(RuntimeError):
+    pass
+
+
+@contextmanager
+def _sku_refresh_lease(region_table):
+    """Serialize all cache writers; crash recovery expires after the host can run."""
+    with open(os.path.join(os.path.dirname(__file__), 'host.json'), encoding='utf-8') as config:
+        timeout = os.environ.get(
+            'AzureFunctionsJobHost__functionTimeout', json.load(config)['functionTimeout'])
+    match = re.fullmatch(r'(\d+):(\d+):(\d+(?:\.\d+)?)', timeout)
+    if not match:
+        raise RuntimeError('Refresh lease requires a bounded Functions timeout of at most one hour')
+    hours, minutes, seconds = map(float, match.groups())
+    if not 0 < hours * 3600 + minutes * 60 + seconds <= 3600:
+        raise RuntimeError('Refresh lease requires a bounded Functions timeout of at most one hour')
+
+    now = datetime.now(timezone.utc)
+    entity = {
+        'PartitionKey': 'lease', 'RowKey': 'sku-cache-writer',
+        'owner': str(uuid.uuid4()),
+        'expiresAt': (now + timedelta(hours=SKU_REFRESH_LEASE_HOURS)).isoformat(),
+    }
+    try:
+        metadata = region_table.create_entity(entity)
+    except ResourceExistsError:
+        try:
+            current = region_table.get_entity('lease', 'sku-cache-writer')
+            if datetime.fromisoformat(current['expiresAt']) > now:
+                raise SkuRefreshInProgressError('Another SKU cache refresh holds the writer lease')
+            metadata = region_table.update_entity(
+                entity, etag=current.metadata['etag'], match_condition=MatchConditions.IfNotModified)
+        except (ResourceModifiedError, ResourceNotFoundError) as exc:
+            raise SkuRefreshInProgressError('SKU cache writer lease changed during acquisition') from exc
+    try:
+        yield
+    finally:
+        # Never delete a replacement owner's lease, even if cleanup is delayed.
+        try:
+            region_table.delete_entity(
+                'lease', 'sku-cache-writer', etag=metadata['etag'],
+                match_condition=MatchConditions.IfNotModified)
+        except (ResourceModifiedError, ResourceNotFoundError):
+            logging.warning('SKU cache writer lease no longer belongs to this invocation')
+
+
+def _run_sku_refresh(bootstrap_only=False, reconcile_only=False) -> None:
+    """Refresh active/bootstrap caches, or reconcile bounded ready-region inventory."""
     logging.info('Starting SKU cache refresh...')
     
     # Get configuration
@@ -1873,7 +1981,12 @@ def _run_sku_refresh(bootstrap_only=False) -> None:
         endpoint=f"https://{storage_account_name}.table.core.windows.net",
         credential=credential
     )
-    
+    table_service.create_table_if_not_exists(REGION_TABLE)
+    with _sku_refresh_lease(table_service.get_table_client(REGION_TABLE)):
+        _run_sku_refresh_locked(table_service, subscription_id, bootstrap_only, reconcile_only)
+
+
+def _run_sku_refresh_locked(table_service, subscription_id, bootstrap_only, reconcile_only):
     # Create table if not exists
     table_name = "vmskus"
     try:
@@ -1904,21 +2017,31 @@ def _run_sku_refresh(bootstrap_only=False) -> None:
     table_service.create_table_if_not_exists(REGION_TABLE)
     region_table = table_service.get_table_client(REGION_TABLE)
     discovery_error = None
-    try:
-        catalog = sync_catalog(region_table, subscription_id, token)
-    except Exception as exc:
-        discovery_error = exc
+    reconciliation_errors = []
+    if reconcile_only:
         catalog = read_catalog(region_table)
-        logging.error('Refreshing known regions despite failed discovery: %s', exc)
-    regions = refresh_targets(catalog, bootstrap_only)
+        regions, reconciliation_errors = _sku_reconciliation_targets(
+            catalog, region_table, table_client, subscription_id, token)
+    else:
+        try:
+            catalog = sync_catalog(region_table, subscription_id, token)
+        except Exception as exc:
+            discovery_error = exc
+            catalog = read_catalog(region_table)
+            logging.error('Refreshing known regions despite failed discovery: %s', exc)
+        regions = refresh_targets(catalog, bootstrap_only)
     logging.info(json.dumps({
-        'event_type': 'region_discovery', 'count': catalog['count'],
+        'event_type': 'sku_reconciliation_selection' if reconcile_only else 'region_discovery',
+        'count': catalog['count'],
         'discoveredAt': catalog['discoveredAt'],
         'refreshTargets': len(regions), 'bootstrapOnly': bootstrap_only,
+        'reconcileOnly': reconcile_only, 'reconciliationErrors': reconciliation_errors,
         'discoveryError': catalog['discoveryError'],
         'notSeen': [r['name'] for r in catalog['regions'] if r.get('notSeen')],
     }))
     if not regions:
+        if reconciliation_errors:
+            raise RuntimeError(f"SKU catalog reconciliation failed: {', '.join(reconciliation_errors)}")
         if discovery_error:
             raise RuntimeError('Public region discovery failed') from discovery_error
         return
@@ -2009,7 +2132,7 @@ def _run_sku_refresh(bootstrap_only=False) -> None:
     logging.info(f"SKU cache refresh processing finished. Updated: {total_updated}, Errors: {total_errors}")
 
     # Prune price-history rows beyond the retention window (I-G)
-    if history_client is not None:
+    if history_client is not None and not reconcile_only:
         try:
             prune_price_history(history_client)
         except Exception as e:
@@ -2024,7 +2147,9 @@ def _run_sku_refresh(bootstrap_only=False) -> None:
     # (issue #21). Now the run fails loudly when any region did not land.
     run_elapsed = time.time() - run_started
     _emit_refresh_run_telemetry(region_outcomes, regions, run_elapsed, total_updated, total_errors,
-                                bootstrap_only=bootstrap_only, discovery_error=discovery_error)
+                                bootstrap_only=bootstrap_only, discovery_error=discovery_error,
+                                reconcile_only=reconcile_only,
+                                reconciliation_errors=reconciliation_errors)
 
     degraded = sorted(
         r for r, o in region_outcomes.items()
@@ -2035,12 +2160,13 @@ def _run_sku_refresh(bootstrap_only=False) -> None:
     missing = sorted(set(regions) - set(region_outcomes))
     problem_regions = sorted(set(degraded) | set(missing))
 
-    if problem_regions or discovery_error:
+    if problem_regions or discovery_error or reconciliation_errors:
         raise RuntimeError(
             f"SKU cache refresh completed with {len(problem_regions)} of {len(regions)} "
             f"region(s) not refreshed: {', '.join(problem_regions)}. "
             f"Updated {total_updated} SKUs in {run_elapsed:.0f}s. "
             f"Discovery error: {discovery_error or 'none'}."
+            f" SKU reconciliation failures: {', '.join(reconciliation_errors) or 'none'}."
         )
     if not bootstrap_only:
         logging.info(f"SKU cache refresh completed. Updated: {total_updated}, Errors: {total_errors}")
@@ -2098,18 +2224,25 @@ def admin_refresh_region(req: func.HttpRequest) -> func.HttpResponse:
         except Exception as e:
             logging.warning(f"Price-history table unavailable for manual refresh: {e}")
 
-        token = get_access_token()
-        count, coverage = refresh_region(region, subscription_id, token, table_client, history_client=history_client)
-        if coverage.get('skusFailedToPersist', 0):
-            raise RuntimeError(f'Incomplete SKU persistence for {region}')
         table_service.create_table_if_not_exists(REGION_TABLE)
-        record_refresh(table_service.get_table_client(REGION_TABLE), region, coverage=coverage)
+        region_table = table_service.get_table_client(REGION_TABLE)
+        with _sku_refresh_lease(region_table):
+            token = get_access_token()
+            count, coverage = refresh_region(
+                region, subscription_id, token, table_client, history_client=history_client)
+            if coverage.get('skusFailedToPersist', 0):
+                raise RuntimeError(f'Incomplete SKU persistence for {region}')
+            record_refresh(region_table, region, coverage=coverage)
         
         return func.HttpResponse(
             json.dumps({'region': region, 'skusUpdated': count, 'status': 'success', 'coverage': coverage}),
             mimetype='application/json',
             status_code=200
         )
+    except SkuRefreshInProgressError as exc:
+        return func.HttpResponse(
+            json.dumps({'error': str(exc), 'region': region}),
+            mimetype='application/json', status_code=409)
     except Exception as e:
         logging.error(f'Error refreshing region {region}: {e}')
         return func.HttpResponse(
@@ -4855,7 +4988,8 @@ def _record_region_outcome(outcomes: Dict[str, Dict], region: str, status: str,
 
 def _emit_refresh_run_telemetry(outcomes: Dict[str, Dict], regions: List[str], run_elapsed: float,
                                 total_updated: int, total_errors: int, bootstrap_only=False,
-                                discovery_error=None) -> None:
+                                discovery_error=None, reconcile_only=False,
+                                reconciliation_errors=None) -> None:
     """
     Emit one event per region plus a run summary.
 
@@ -4879,8 +5013,10 @@ def _emit_refresh_run_telemetry(outcomes: Dict[str, Dict], regions: List[str], r
     missing = sorted(set(regions) - set(outcomes))
 
     logging.info(json.dumps({
-        'event_type': 'sku_refresh_run',
+        'event_type': 'sku_reconciliation_refresh_run' if reconcile_only else 'sku_refresh_run',
         'bootstrapOnly': bootstrap_only,
+        'reconcileOnly': reconcile_only,
+        'reconciliationErrors': reconciliation_errors or [],
         'discoveryError': str(discovery_error)[:500] if discovery_error else '',
         'runDurationSec': round(run_elapsed, 1),
         'slowestRegionSec': slowest,

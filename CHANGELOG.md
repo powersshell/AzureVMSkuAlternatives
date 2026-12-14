@@ -2,6 +2,8 @@
 
 ## 2026-12-14
 
+- **fix:** Reconcile ready-region SKU inventories hourly with bounded scans and durable rotation; serialize refresh writers with a shared Table lease to prevent overlapping catalog updates.
+- **improvement:** Collect the reviewer's bounded seven-day run inventory deterministically, retaining successful runs for recovery checks instead of relying on the agent to paginate.
 - **fix:** Read Flex Consumption runtime state directly from ARM during regional diagnostics.
 - **improvement:** Enable dedicated Actions triage issues and repository-scoped read-only log/source evidence, retaining threat-checked publication and human-approved repairs. Require pagination or an explicit incomplete-scan warning.
 - **fix:** Preserve complete missing-SKU names and cache timestamps in coverage artifacts, and add an evidence-first, single-region operator refresh with telemetry prerequisites and independent post-refresh verification.

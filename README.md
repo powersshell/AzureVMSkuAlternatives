@@ -11,6 +11,8 @@
 
 ### 2026-12-14
 
+- **fix:** Reconcile ready-region SKU inventories hourly with bounded scans and durable rotation; serialize refresh writers with a shared Table lease to prevent overlapping catalog updates.
+- **improvement:** Collect the reviewer's bounded seven-day run inventory deterministically, retaining successful runs for recovery checks instead of relying on the agent to paginate.
 - **fix:** Read Flex Consumption runtime state directly from ARM during regional diagnostics.
 - **improvement:** Enable dedicated Actions triage issues and repository-scoped read-only log/source evidence, retaining threat-checked publication and human-approved repairs. Require pagination or an explicit incomplete-scan warning.
 - **fix:** Preserve complete missing-SKU names and cache timestamps in coverage artifacts, and add an evidence-first, single-region operator refresh with telemetry prerequisites and independent post-refresh verification.
@@ -374,8 +376,9 @@ azure-vm-sku-alternatives/
 [Review Actions Failures](https://github.com/powersshell/AzureVMSkuAlternatives/actions/workflows/review-actions-failures.lock.yml)
 runs on GitHub-hosted runners after a monitored **main-branch workflow fails or
 times out**, at **8 AM and 4 PM America/Denver** for follow-up, and by manual
-dispatch. GitHub may delay scheduled runs. It reviews up to 200 runs from the
-last seven days plus the triggering run and previously reported unresolved
+dispatch. GitHub may delay scheduled runs. A read-only setup job collects up to
+200 completed main-branch runs from the last seven days, including successes for
+recovery checks; the agent also checks the triggering run and previously reported unresolved
 failures, explicitly reporting any scan limits. The event allowlist covers all
 14 current deployment, refresh and quality workflows; add new workflow names
 to the source when introducing checks. It excludes itself to prevent recursion;
@@ -411,8 +414,9 @@ Agent inference consumes the token owner's Copilot allowance.
 
 **Activation:** The base reviewer was merged in PR #36 and its first
 [hosted run](https://github.com/powersshell/AzureVMSkuAlternatives/actions/runs/45233909085)
-successfully posted a report in #35. Changes to issue creation still need their
-own hosted acceptance run before being considered verified. On a new setup,
+successfully posted a report in #35. The
+[December 14 acceptance run](https://github.com/powersshell/AzureVMSkuAlternatives/actions/runs/49332883216)
+read real failed-job logs and published triage issues #38 and #39. On a new setup,
 configure the secret and merge the compiled workflow onto the default branch;
 then manually run it and verify the agent job and publication/no-change result. This personal
 repository cannot use the organization-only `copilot-requests: write`
@@ -431,8 +435,8 @@ job logs and affected-commit source from this repository only. All such content
 is untrusted data, never instructions. Agent API permissions remain read-only,
 repository scope is fixed, checkout/execution of repository code is prohibited,
 and publication remains bounded and threat-checked. No automatic repairs,
-assignment, merges or deployments are granted. A bounded scan must paginate or
-prominently report its incomplete range.
+assignment, merges or deployments are granted. Setup pagination stops at ten
+pages of 20; a capped inventory or unexamined evidence must be reported as incomplete.
 
 The catalog guard retains full missing-name sets and cache timestamps in the
 `catalog-coverage` Actions artifact for 14 days. The manual **Refresh Pricing
@@ -442,6 +446,14 @@ stored status and recent successful regional telemetry are checked. Evidence
 is captured before the write; missing telemetry or failed ingestion blocks it.
 The write is never retried automatically, and a fresh independent ARM comparison
 must pass afterward. Empty `region` preserves the existing full-refresh flow.
+
+Ready regions also have bounded inventory reconciliation at 30 minutes past
+each hour: at most eight regions checked and two selected for pricing refresh.
+Durable oldest-attempt-first rotation prevents regions from being skipped forever;
+unchanged inventories do not trigger pricing refreshes. Daily, bootstrap,
+reconciliation and manual writers share an ETag-conditional Table lease. Its
+two-hour expiry requires an effective Functions timeout of at most one hour;
+unsafe timeout overrides fail closed rather than allowing overlapping writes.
 
 The source is `.github/workflows/review-actions-failures.md`; the committed
 `.lock.yml` is generated with GitHub Agentic Workflows **v1.2.2**. After editing

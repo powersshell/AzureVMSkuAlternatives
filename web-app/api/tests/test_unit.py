@@ -9,15 +9,22 @@ import sys
 import os
 import importlib
 import types
+from contextlib import nullcontext
 
 # Import specific functions from function_app without triggering azure.functions import.
 # We mock the azure modules so the top-level import succeeds even without azure SDK.
 _AZURE_MOCKS = {}
 for mod_name in ['azure', 'azure.functions', 'azure.data', 'azure.data.tables',
-                 'azure.identity']:
+                 'azure.identity', 'azure.core', 'azure.core.exceptions']:
     if mod_name not in sys.modules:
         _AZURE_MOCKS[mod_name] = types.ModuleType(mod_name)
         sys.modules[mod_name] = _AZURE_MOCKS[mod_name]
+
+if 'azure.core' in _AZURE_MOCKS:
+    _AZURE_MOCKS['azure.core'].MatchConditions = types.SimpleNamespace(IfNotModified='IfNotModified')
+if 'azure.core.exceptions' in _AZURE_MOCKS:
+    for name in ('ResourceExistsError', 'ResourceModifiedError', 'ResourceNotFoundError'):
+        setattr(_AZURE_MOCKS['azure.core.exceptions'], name, type(name, (Exception,), {}))
 
 # Add fake classes/attributes needed for function_app.py top-level imports
 _func_mod = sys.modules['azure.functions']
@@ -280,6 +287,7 @@ class TestPublicRegions:
         monkeypatch.setattr(app, 'TableServiceClient', lambda **kw: types.SimpleNamespace(
             create_table_if_not_exists=lambda *a: None, get_table_client=lambda *a: table))
         monkeypatch.setattr(app, 'get_access_token', lambda: 'token')
+        monkeypatch.setattr(app, '_sku_refresh_lease', lambda *args: nullcontext())
         monkeypatch.setattr(app, 'sync_catalog', lambda *args: {
             'count': 3, 'regions': regions, 'discoveredAt': '2026-11-13T00:00:00+00:00',
             'discoveryError': None,
@@ -362,6 +370,378 @@ class TestPublicRegions:
         assert data['regions'][0]['name'] == 'belgiumcentral'
         table.rows.clear()
         assert app.list_regions(object()).status_code == 503
+
+    @pytest.mark.parametrize('hours,stale', [(26, False), (28, True)])
+    def test_region_freshness_uses_last_success_not_latest_failed_attempt(self, hours, stale):
+        import region_catalog
+        from datetime import datetime, timedelta, timezone
+        from .test_regions import Table
+        table = Table()
+        now = datetime.now(timezone.utc)
+        succeeded = (now - timedelta(hours=hours)).isoformat()
+        table.upsert_entity({
+            'PartitionKey': 'public', 'RowKey': 'catalog', 'discoveredAt': now.isoformat(),
+            'regionsJson': '[{"name":"eastus","displayName":"East US","lifecycle":"active"}]',
+        })
+        table.upsert_entity({
+            'PartitionKey': 'status', 'RowKey': 'eastus', 'dataStatus': 'ready',
+            'lastSuccessfulRefresh': succeeded, 'skuCount': 2, 'pricedSkuCount': 2,
+        })
+        region_catalog.record_refresh(table, 'eastus', error=RuntimeError('Refresh failed'))
+        served = region_catalog.read_catalog(table)['regions'][0]
+        assert served['dataStatus'] == 'failed'
+        assert served['lastSuccessfulRefresh'] == succeeded
+        assert served['dataStale'] is stale
+
+@pytest.mark.unit
+class TestSkuCatalogReconciliation:
+    @pytest.fixture
+    def setup_reconciliation(self, monkeypatch):
+        import function_app as app
+        from .test_regions import Table
+
+        class SkuTable(Table):
+            def query_entities(self, query_filter, parameters=None, select=None):
+                self.queries.append((query_filter, parameters, select))
+                if parameters:
+                    query_filter = f"PartitionKey eq '{parameters['region']}'"
+                rows = super().query_entities(query_filter)
+                return [{key: row[key] for key in select} for row in rows] if select else rows
+
+        region_table, sku_table = Table(), SkuTable()
+        sku_table.queries = []
+        regions = [
+            {'name': name, 'lifecycle': 'active', 'dataStatus': 'ready'}
+            for name in ('eastus', 'swedencentral', 'westus')
+        ]
+        regions.extend([
+            {'name': 'pending', 'lifecycle': 'active', 'dataStatus': 'pending'},
+            {'name': 'failed', 'lifecycle': 'active', 'dataStatus': 'failed'},
+            {'name': 'future', 'lifecycle': 'announced', 'dataStatus': 'announced'},
+        ])
+        catalog = {
+            'count': len(regions), 'regions': regions,
+            'discoveredAt': '2026-12-14T00:00:00+00:00', 'discoveryError': None,
+        }
+        monkeypatch.setenv('SKU_CACHE_STORAGE_ACCOUNT', 'fixture')
+        monkeypatch.setenv('AZURE_SUBSCRIPTION_ID', 'subscription')
+        monkeypatch.setattr(app, 'TableServiceClient', lambda **kw: types.SimpleNamespace(
+            create_table_if_not_exists=lambda *a: None,
+            get_table_client=lambda name: region_table if name == app.REGION_TABLE else sku_table))
+        monkeypatch.setattr(app, 'get_access_token', lambda: 'token')
+        monkeypatch.setattr(app, '_sku_refresh_lease', lambda *args: nullcontext())
+        monkeypatch.setattr(app, 'read_catalog', lambda *args: catalog)
+        monkeypatch.setattr(app, 'sync_catalog', lambda *args: pytest.fail('Hourly checks must not rediscover'))
+        monkeypatch.setattr(app, 'fetch_network_bandwidth', lambda: {})
+        monkeypatch.setattr(app, 'seed_cpu_performance_table', lambda *args: None)
+        monkeypatch.setattr(app, 'seed_gpu_performance_table', lambda *args: None)
+        monkeypatch.setattr(app, 'prune_price_history', lambda *args: pytest.fail('No hourly history scan'))
+        monkeypatch.setattr(app.time, 'sleep', lambda *args: None)
+        monkeypatch.setattr(app, '_emit_coverage_telemetry', lambda *args: None)
+        for region in ('eastus', 'swedencentral', 'westus'):
+            sku_table.upsert_entity({
+                'PartitionKey': region, 'RowKey': 'Standard_D2s_v5', 'name': 'Standard_D2s_v5',
+            })
+        return app, catalog, region_table, sku_table
+
+    def test_late_published_size_on_second_page_refreshes_only_affected_region(
+            self, monkeypatch, setup_reconciliation, caplog):
+        app, _, region_table, _ = setup_reconciliation
+        refreshed, urls = [], []
+
+        def get(url, **kwargs):
+            urls.append(url)
+            second = url == 'https://management.azure.com/second'
+            payload = {'value': [
+                {'name': 'Standard_L2s_v5' if second else 'Standard_D2s_v5',
+                 'resourceType': 'virtualMachines'},
+                {'name': 'Standard_Ignore_Promo', 'resourceType': 'virtualMachines'},
+                {'name': 'Standard_NotAVm', 'resourceType': 'disks'},
+            ]}
+            if "location eq 'swedencentral'" in url:
+                payload['nextLink'] = 'https://management.azure.com/second'
+            return types.SimpleNamespace(ok=True, json=lambda: payload)
+
+        def refresh(region, *args):
+            refreshed.append(region)
+            return 2, {'region': region, 'totalSkus': 2, 'paygLinux': 2}
+
+        monkeypatch.setattr(app.requests, 'get', get)
+        monkeypatch.setattr(app, 'refresh_region', refresh)
+        with caplog.at_level('INFO'):
+            app.reconcile_sku_catalog(None)
+        assert refreshed == ['swedencentral']
+        assert len(urls) == 4
+        assert region_table.rows['status', 'swedencentral']['dataStatus'] == 'ready'
+        assert region_table.rows['sku-reconciliation', 'swedencentral']['missingSkuCount'] == 1
+        import json
+        events = [json.loads(record.message) for record in caplog.records
+                  if record.message.startswith('{')]
+        assert any(event['event_type'] == 'sku_reconciliation_refresh_run' for event in events)
+        assert not any(event['event_type'] == 'sku_refresh_run' for event in events)
+
+    def test_equal_or_smaller_inventory_and_promo_do_not_refresh_prices(
+            self, monkeypatch, setup_reconciliation):
+        app, _, region_table, sku_table = setup_reconciliation
+        sku_table.upsert_entity({
+            'PartitionKey': 'eastus', 'RowKey': 'Standard_D4s_v5', 'name': 'Standard_D4s_v5',
+        })
+        monkeypatch.setattr(app, 'get_vm_skus_for_location', lambda *args: [
+            {'name': 'Standard_D2s_v5'}, {'name': 'Standard_D2s_v5_Promo'},
+        ])
+        monkeypatch.setattr(app, 'refresh_region', lambda *args: pytest.fail('No regional refresh'))
+        monkeypatch.setattr(app, 'fetch_network_bandwidth', lambda: pytest.fail('No enrichment fetch'))
+        monkeypatch.setattr(app, 'fetch_bulk_region_pricing', lambda *a, **k: pytest.fail('No pricing fetch'))
+        monkeypatch.setattr(app, 'get_vm_skus_with_cache', lambda *args: pytest.fail('No process cache'))
+        app.reconcile_sku_catalog(None)
+        assert len(region_table.rows) == 3
+        assert all(row['error'] == '' and row['missingSkuCount'] == 0
+                   for row in region_table.rows.values())
+        assert ('eastus', 'Standard_D4s_v5') in sku_table.rows
+        assert all(query[2] == ['RowKey'] and query[1]['region'] in
+                   ('eastus', 'swedencentral', 'westus') for query in sku_table.queries)
+
+    @pytest.mark.parametrize('missing,check_limit,refresh_limit,expected', [
+        (False, 2, 1, [[], []]),
+        (True, 3, 1, [['eastus'], ['swedencentral'], ['westus']]),
+    ])
+    def test_durable_rotation_respects_check_and_refresh_caps(
+            self, monkeypatch, setup_reconciliation, missing, check_limit, refresh_limit, expected):
+        app, catalog, region_table, sku_table = setup_reconciliation
+        checked = []
+        monkeypatch.setattr(app, 'SKU_RECONCILE_CHECK_LIMIT', check_limit)
+        monkeypatch.setattr(app, 'SKU_RECONCILE_REFRESH_LIMIT', refresh_limit)
+
+        def fetch(subscription, region, token):
+            checked.append(region)
+            return [{'name': 'Standard_L2s_v5' if missing else 'Standard_D2s_v5'}]
+
+        monkeypatch.setattr(app, 'get_vm_skus_for_location', fetch)
+        for targets in expected:
+            found, errors = app._sku_reconciliation_targets(
+                catalog, region_table, sku_table, 'subscription', 'token')
+            assert found == targets
+            assert errors == []
+        assert checked == (['eastus', 'swedencentral', 'westus'] if missing else
+                           ['eastus', 'swedencentral', 'westus', 'eastus'])
+        assert all(row['lastAttempt'] for row in region_table.rows.values())
+
+    @pytest.mark.parametrize('failure', ['page', 'empty', 'cache'])
+    def test_failed_checks_surface_and_advance_without_touching_ready_cache(
+            self, monkeypatch, setup_reconciliation, failure):
+        app, catalog, region_table, sku_table = setup_reconciliation
+        monkeypatch.setattr(app, 'SKU_RECONCILE_CHECK_LIMIT', 1)
+        if failure == 'page':
+            calls = []
+
+            def get(url, **kwargs):
+                calls.append(url)
+                return types.SimpleNamespace(
+                    ok=len(calls) == 1, status_code=403,
+                    json=lambda: {'value': [{'name': 'Standard_L2s_v5',
+                                            'resourceType': 'virtualMachines'}],
+                                  'nextLink': 'https://management.azure.com/second'})
+
+            monkeypatch.setattr(app.requests, 'get', get)
+        else:
+            monkeypatch.setattr(app, 'get_vm_skus_for_location',
+                                lambda *args: [] if failure == 'empty' else [{'name': 'Standard_L2s_v5'}])
+            if failure == 'cache':
+                monkeypatch.setattr(sku_table, 'query_entities',
+                                    lambda **kw: (_ for _ in ()).throw(RuntimeError('Storage unavailable')))
+        monkeypatch.setattr(app, 'refresh_region', lambda *args: pytest.fail('No partial refresh'))
+        with pytest.raises(RuntimeError, match='SKU catalog reconciliation failed: eastus'):
+            app.reconcile_sku_catalog(None)
+        assert region_table.rows['sku-reconciliation', 'eastus']['error']
+        assert all(region['dataStatus'] == 'ready' for region in catalog['regions'][:3])
+        assert len(sku_table.rows) == 3
+        # A permanently failing first region cannot pin the sweep on itself.
+        with pytest.raises(RuntimeError, match='SKU catalog reconciliation failed: swedencentral'):
+            app.reconcile_sku_catalog(None)
+        assert region_table.rows['sku-reconciliation', 'swedencentral']['error']
+
+    def test_progress_persistence_failure_aborts_instead_of_losing_rotation(
+            self, monkeypatch, setup_reconciliation):
+        app, _, region_table, _ = setup_reconciliation
+        monkeypatch.setattr(app, 'get_vm_skus_for_location',
+                            lambda *args: [{'name': 'Standard_L2s_v5'}])
+        monkeypatch.setattr(region_table, 'upsert_entity',
+                            lambda *args: (_ for _ in ()).throw(RuntimeError('Cannot persist progress')))
+        monkeypatch.setattr(app, 'refresh_region', lambda *args: pytest.fail('No undurable refresh'))
+        with pytest.raises(RuntimeError, match='Cannot persist progress'):
+            app.reconcile_sku_catalog(None)
+
+    @pytest.mark.parametrize('failure', ['exception', 'unpriced'])
+    def test_targeted_refresh_failure_retries_and_preserves_bootstrap_status(
+            self, monkeypatch, setup_reconciliation, failure, caplog):
+        app, _, region_table, _ = setup_reconciliation
+        monkeypatch.setattr(app, 'SKU_RECONCILE_CHECK_LIMIT', 1)
+        monkeypatch.setattr(app, 'get_vm_skus_for_location',
+                            lambda *args: [{'name': 'Standard_L2s_v5'}])
+        refreshed = []
+
+        def refresh(region, *args):
+            refreshed.append(region)
+            if failure == 'exception':
+                raise RuntimeError('Pricing pagination incomplete')
+            return 2, {'region': region, 'totalSkus': 2, 'paygLinux': 0}
+
+        monkeypatch.setattr(app, 'refresh_region', refresh)
+        with caplog.at_level('INFO'), pytest.raises(
+                RuntimeError, match=r'1 of 1 region\(s\) not refreshed: eastus'):
+            app.reconcile_sku_catalog(None)
+        assert refreshed == ['eastus', 'eastus']
+        assert region_table.rows['status', 'eastus']['dataStatus'] == (
+            'failed' if failure == 'exception' else 'ready')
+        assert region_table.rows['sku-reconciliation', 'eastus']['lastAttempt']
+        import json
+        summary = next(json.loads(record.message) for record in caplog.records
+                       if record.message.startswith('{"event_type": "sku_reconciliation_refresh_run"'))
+        assert summary['regionsFailed' if failure == 'exception' else 'regionsUnpriced'] == ['eastus']
+
+    def test_missing_region_outcome_fails_closed(self, monkeypatch, setup_reconciliation):
+        app, _, _, _ = setup_reconciliation
+        monkeypatch.setattr(app, 'SKU_RECONCILE_CHECK_LIMIT', 1)
+        monkeypatch.setattr(app, 'get_vm_skus_for_location',
+                            lambda *args: [{'name': 'Standard_L2s_v5'}])
+        monkeypatch.setattr(app, 'refresh_region',
+                            lambda *args: (2, {'region': 'eastus', 'totalSkus': 2, 'paygLinux': 2}))
+        monkeypatch.setattr(app, '_record_region_outcome', lambda *args: None)
+        with pytest.raises(RuntimeError, match=r'1 of 1 region\(s\) not refreshed: eastus'):
+            app.reconcile_sku_catalog(None)
+
+
+@pytest.mark.unit
+class TestSkuRefreshLease:
+    @pytest.fixture
+    def lease_table(self, monkeypatch):
+        import function_app as app
+        monkeypatch.delenv('AzureFunctionsJobHost__functionTimeout', raising=False)
+
+        class Row(dict):
+            def __init__(self, value, etag):
+                super().__init__(value)
+                self.metadata = {'etag': etag}
+
+        class LeaseTable:
+            row = None
+            version = 0
+
+            def create_entity(self, entity):
+                if self.row is not None:
+                    raise app.ResourceExistsError('Exists')
+                self.version += 1
+                self.row = Row(entity, str(self.version))
+                return self.row.metadata
+
+            def get_entity(self, partition, key):
+                assert (partition, key) == ('lease', 'sku-cache-writer')
+                return Row(self.row, self.row.metadata['etag'])
+
+            def update_entity(self, entity, etag, match_condition):
+                assert match_condition == app.MatchConditions.IfNotModified
+                if self.row.metadata['etag'] != etag:
+                    raise app.ResourceModifiedError('Changed')
+                self.row = None
+                return self.create_entity(entity)
+
+            def delete_entity(self, partition, key, etag, match_condition):
+                assert (partition, key) == ('lease', 'sku-cache-writer')
+                assert match_condition == app.MatchConditions.IfNotModified
+                if self.row.metadata['etag'] != etag:
+                    raise app.ResourceModifiedError('Changed')
+                self.row = None
+
+        return LeaseTable()
+
+    @pytest.mark.parametrize('bootstrap,reconcile', [(False, False), (True, False), (False, True)])
+    def test_all_scheduled_modes_share_writer_lease(
+            self, monkeypatch, lease_table, bootstrap, reconcile):
+        import function_app as app
+        monkeypatch.setenv('SKU_CACHE_STORAGE_ACCOUNT', 'fixture')
+        monkeypatch.setenv('AZURE_SUBSCRIPTION_ID', 'subscription')
+        monkeypatch.setattr(app, 'TableServiceClient', lambda **kw: types.SimpleNamespace(
+            create_table_if_not_exists=lambda *args: None,
+            get_table_client=lambda *args: lease_table))
+        entered = []
+
+        def worker(*args):
+            assert lease_table.row
+            entered.append(True)
+            with pytest.raises(app.SkuRefreshInProgressError):
+                app._run_sku_refresh(bootstrap, reconcile)
+
+        monkeypatch.setattr(app, '_run_sku_refresh_locked', worker)
+        app._run_sku_refresh(bootstrap, reconcile)
+        assert entered == [True]
+        assert lease_table.row is None
+
+    def test_manual_refresh_rejects_busy_writer_before_fetching_data(self, monkeypatch, lease_table):
+        import function_app as app
+        monkeypatch.setenv('SKU_CACHE_STORAGE_ACCOUNT', 'fixture')
+        monkeypatch.setenv('AZURE_SUBSCRIPTION_ID', 'subscription')
+        monkeypatch.setattr(app, 'TableServiceClient', lambda **kw: types.SimpleNamespace(
+            create_table_if_not_exists=lambda *args: None,
+            get_table_client=lambda *args: lease_table))
+        monkeypatch.setattr(app, 'refresh_region', lambda *args, **kw: pytest.fail('Concurrent write'))
+        monkeypatch.setattr(app, 'get_access_token', lambda: pytest.fail('Busy lease must fail early'))
+        monkeypatch.setattr(app.func, 'HttpResponse',
+                            lambda body, **kw: types.SimpleNamespace(body=body, **kw))
+        with app._sku_refresh_lease(lease_table):
+            result = app.admin_refresh_region(types.SimpleNamespace(params={'region': 'eastus'}))
+            assert result.status_code == 409
+        assert lease_table.row is None
+
+    def test_failure_releases_lease_and_expired_crashed_writer_can_be_replaced(self, lease_table):
+        import function_app as app
+        with pytest.raises(RuntimeError, match='Refresh failed'):
+            with app._sku_refresh_lease(lease_table):
+                raise RuntimeError('Refresh failed')
+        assert lease_table.row is None
+        lease_table.create_entity({
+            'PartitionKey': 'lease', 'RowKey': 'sku-cache-writer',
+            'owner': 'dead-worker', 'expiresAt': '2000-01-01T00:00:00+00:00',
+        })
+        with app._sku_refresh_lease(lease_table):
+            assert lease_table.row['owner'] != 'dead-worker'
+        assert lease_table.row is None
+
+    def test_competing_expired_lease_takeover_is_conditional(self, monkeypatch, lease_table):
+        import function_app as app
+        lease_table.create_entity({
+            'PartitionKey': 'lease', 'RowKey': 'sku-cache-writer',
+            'owner': 'dead-worker', 'expiresAt': '2000-01-01T00:00:00+00:00',
+        })
+        original_update = lease_table.update_entity
+
+        def competing_update(entity, etag, match_condition):
+            lease_table.row = None
+            lease_table.create_entity({**entity, 'owner': 'other-contender'})
+            return original_update(entity, etag, match_condition)
+
+        monkeypatch.setattr(lease_table, 'update_entity', competing_update)
+        with pytest.raises(app.SkuRefreshInProgressError):
+            with app._sku_refresh_lease(lease_table):
+                pytest.fail('Lost ETag race must not enter writer body')
+        assert lease_table.row['owner'] == 'other-contender'
+
+    def test_old_cleanup_cannot_delete_new_owner(self, lease_table):
+        import function_app as app
+        with app._sku_refresh_lease(lease_table):
+            replacement = {**lease_table.row, 'owner': 'replacement'}
+            lease_table.row = None
+            lease_table.create_entity(replacement)
+        assert lease_table.row['owner'] == 'replacement'
+
+    @pytest.mark.parametrize('timeout', ['02:00:00', '-1', 'invalid'])
+    def test_unsafe_host_timeout_fails_before_acquiring_lease(self, monkeypatch, lease_table, timeout):
+        import function_app as app
+        monkeypatch.setenv('AzureFunctionsJobHost__functionTimeout', timeout)
+        with pytest.raises(RuntimeError, match='at most one hour'):
+            with app._sku_refresh_lease(lease_table):
+                pytest.fail('No writer may outlive the lease safety window')
+        assert lease_table.row is None
+
 
 @pytest.mark.unit
 class TestSavingsPlanPricing:
